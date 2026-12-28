@@ -124,6 +124,7 @@ namespace MCPForUnity.Editor.Services
                 EditorPrefs.SetString(EditorPrefKeys.PackageDeployLastSourcePath, sourcePath);
 
                 AssetDatabase.Refresh(ImportAssetOptions.ForceUpdate);
+                AssetPathUtility.InvalidatePackageMetadataCache();
                 return Success("Deployment completed.", sourcePath, targetPath, backupPath);
             }
             catch (Exception ex)
@@ -163,6 +164,7 @@ namespace MCPForUnity.Editor.Services
                 ReplaceDirectory(backupPath, targetPath);
 
                 AssetDatabase.Refresh(ImportAssetOptions.ForceUpdate);
+                AssetPathUtility.InvalidatePackageMetadataCache();
                 return Success("Restore completed.", null, targetPath, backupPath);
             }
             catch (Exception ex)

@@ -34,5 +34,18 @@ namespace MCPForUnityTests.Editor.Helpers
             EditorPrefs.SetBool(EditorPrefKeys.DevModeForceServerRefresh, false);
             Assert.DoesNotThrow(() => AssetPathUtility.ShouldUseUvxOffline());
         }
+
+        [Test]
+        public void ShouldUseUvxOffline_DoesNotBlockMainThread()
+        {
+            EditorPrefs.SetBool(EditorPrefKeys.DevModeForceServerRefresh, false);
+            AssetPathUtility.InvalidateOfflineProbeCache();
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            AssetPathUtility.ShouldUseUvxOffline();
+            sw.Stop();
+
+            Assert.Less(sw.ElapsedMilliseconds, 500, "Offline probe must not block the Unity main thread");
+        }
     }
 }

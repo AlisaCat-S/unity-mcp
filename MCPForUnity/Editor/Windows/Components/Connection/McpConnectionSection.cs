@@ -42,6 +42,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
         private Label httpServerCommandHint;
         private TextField httpUrlField;
         private Button startHttpServerButton;
+        private Label serverProgressLabel;
         private VisualElement unitySocketPortRow;
         private TextField unityPortField;
         private VisualElement statusIndicator;
@@ -58,12 +59,11 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
         private bool connectionToggleInProgress;
         private bool httpServerToggleInProgress;
         private bool stoppingHttpServer;
+        private bool manualCommandPopulated;
         private Task verificationTask;
         private string lastHealthStatus;
         private int consecutiveVerifyFailures;
-        private double lastLocalServerRunningPollTime;
         private bool lastLocalServerRunning;
-        private int consecutiveServerDownPolls;
         private bool sessionWasRunning;
 
         // Reference to Advanced section for health status updates
@@ -104,6 +104,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             httpServerCommandHint = Root.Q<Label>("http-server-command-hint");
             httpUrlField = Root.Q<TextField>("http-url");
             startHttpServerButton = Root.Q<Button>("start-http-server-button");
+            serverProgressLabel = Root.Q<Label>("server-progress-label");
             unitySocketPortRow = Root.Q<VisualElement>("unity-socket-port-row");
             unityPortField = Root.Q<TextField>("unity-port");
             statusIndicator = Root.Q<VisualElement>("status-indicator");
@@ -258,6 +259,17 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
                 startHttpServerButton.clicked += OnHttpServerToggleClicked;
             }
 
+            if (manualCommandFoldout != null)
+            {
+                manualCommandFoldout.RegisterValueChangedCallback(evt =>
+                {
+                    if (evt.newValue)
+                    {
+                        UpdateHttpServerCommandDisplay(forcePopulate: true);
+                    }
+                });
+            }
+
             if (copyHttpServerCommandButton != null)
             {
                 copyHttpServerCommandButton.clicked += () =>
@@ -366,23 +378,28 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
 
             // Keep the Start/Stop Server button label in sync even when the session is not running
             // (e.g., orphaned server after a domain reload).
-            // NOTE: This also updates lastLocalServerRunning which is used below for session toggle visibility.
+            // NOTE: This uses non-blocking cached reachability from McpServerStatusService so the
+            // Unity main thread is never stalled on window open or periodic UI ticks.
             UpdateStartHttpButtonState();
 
             // A down-poll streak accumulated before/while no session was running must not
-            // carry into a freshly started session — it would satisfy orphan detection
-            // before the first post-start probe refreshes (the poll cadence is 0.75s).
+            // carry into a freshly started session.
+            McpServerStatusService.SyncSessionTransition(isRunning);
             if (isRunning && !sessionWasRunning)
             {
-                consecutiveServerDownPolls = 0;
+                McpServerStatusService.ResetDownPollStreak();
             }
             sessionWasRunning = isRunning;
+
+            bool anyToggleInProgress = connectionToggleInProgress
+                || httpServerToggleInProgress
+                || McpServerStatusService.IsOperationInProgress;
 
             // Detect orphaned session: if HTTP Local session thinks it's running but the server is gone,
             // automatically end the session to keep UI in sync with reality.
             bool editorBusy = EditorApplication.isCompiling || EditorApplication.isUpdating;
-            if (ShouldEndOrphanedSession(showLocalServerControls, isRunning, connectionToggleInProgress,
-                    editorBusy, consecutiveServerDownPolls))
+            if (ShouldEndOrphanedSession(showLocalServerControls, isRunning, anyToggleInProgress,
+                    editorBusy, McpServerStatusService.ConsecutiveServerDownPolls))
             {
                 McpLog.Info("Server no longer running; ending orphaned session.");
                 _ = EndOrphanedSessionAsync();
@@ -492,6 +509,11 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
 
         public void UpdateHttpServerCommandDisplay()
         {
+            UpdateHttpServerCommandDisplay(forcePopulate: false);
+        }
+
+        private void UpdateHttpServerCommandDisplay(bool forcePopulate)
+        {
             if (httpServerCommandSection == null || httpServerCommandField == null)
             {
                 return;
@@ -508,6 +530,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
                 httpServerCommandField.value = string.Empty;
                 httpServerCommandField.tooltip = string.Empty;
                 httpServerCommandField.SetEnabled(false);
+                manualCommandPopulated = false;
                 if (httpServerCommandHint != null)
                 {
                     httpServerCommandHint.text = string.Empty;
@@ -516,6 +539,13 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
                 {
                     copyHttpServerCommandButton.SetEnabled(false);
                 }
+                return;
+            }
+
+            // Defer building the manual server command while the foldout is collapsed so
+            // opening the main window does zero extra path/command resolution work.
+            if (!forcePopulate && manualCommandFoldout != null && !manualCommandFoldout.value && !manualCommandPopulated)
+            {
                 return;
             }
 
@@ -534,6 +564,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
                     httpServerCommandHint.AddToClassList("http-local-url-error");
                 }
                 copyHttpServerCommandButton?.SetEnabled(false);
+                manualCommandPopulated = true;
                 return;
             }
 
@@ -570,6 +601,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
                     copyHttpServerCommandButton.SetEnabled(false);
                 }
             }
+            manualCommandPopulated = true;
         }
 
         private void UpdateHttpFieldVisibility()
@@ -619,6 +651,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             {
                 startHttpServerButton.SetEnabled(false);
                 startHttpServerButton.tooltip = string.Empty;
+                UpdateServerProgressLabel(visible: false, null);
                 return;
             }
 
@@ -627,38 +660,27 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             bool canStartLocalServer = httpLocalSelected && localUrlAllowedForLaunch;
             bool localServerRunning = false;
 
-            // Avoid running expensive port/PID checks every UI tick; use a fast socket probe for UI state.
+            // Non-blocking reachability: read cached value immediately and schedule a background probe if stale.
             if (httpLocalSelected)
             {
-                double now = EditorApplication.timeSinceStartup;
-                if ((now - lastLocalServerRunningPollTime) > 0.75f || httpServerToggleInProgress)
-                {
-                    lastLocalServerRunningPollTime = now;
-                    lastLocalServerRunning = MCPServiceLocator.Server.IsLocalHttpServerReachable();
-
-                    // Probe results taken while the editor is busy are unreliable (main-thread
-                    // stalls starve the connect wait), so they don't count toward teardown.
-                    if (EditorApplication.isCompiling || EditorApplication.isUpdating)
-                    {
-                        consecutiveServerDownPolls = 0;
-                    }
-                    else
-                    {
-                        consecutiveServerDownPolls = lastLocalServerRunning ? 0 : consecutiveServerDownPolls + 1;
-                    }
-                }
+                McpServerStatusService.RequestReachabilityRefresh();
+                lastLocalServerRunning = McpServerStatusService.IsLocalServerReachable;
                 localServerRunning = lastLocalServerRunning;
             }
+
+            bool sharedBusy = McpServerStatusService.IsOperationInProgress;
+            bool isStopping = stoppingHttpServer || McpServerStatusService.IsStoppingOperation;
+            bool isStarting = (httpServerToggleInProgress && !localServerRunning)
+                || McpServerStatusService.IsStartingOperation;
 
             // Server button only controls server lifecycle (Start/Stop Server).
             // Session lifecycle is handled by the separate connectionToggleButton.
             bool shouldShowStop = localServerRunning;
-            // While we are launching+connecting and the server isn't up yet, show a transient "Starting…" label.
-            if (stoppingHttpServer)
+            if (isStopping)
             {
                 startHttpServerButton.text = "Stopping…";
             }
-            else if (httpServerToggleInProgress && !localServerRunning)
+            else if (isStarting)
             {
                 startHttpServerButton.text = "Starting…";
             }
@@ -666,16 +688,60 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             {
                 startHttpServerButton.text = shouldShowStop ? "Stop Server" : "Start Server";
             }
+
+            if (httpLocalSelected && (isStarting || isStopping))
+            {
+                UpdateServerProgressLabel(visible: true, FormatProgressText(McpServerStatusService.CurrentPhase, McpServerStatusService.OperationElapsedSeconds));
+            }
+            else
+            {
+                UpdateServerProgressLabel(visible: false, null);
+            }
+
             // Note: Server logs may contain transient HTTP 400s on /mcp during startup probing and
             // CancelledError stack traces on shutdown when streaming requests are cancelled; this is expected.
             startHttpServerButton.EnableInClassList("server-running", localServerRunning);
             startHttpServerButton.SetEnabled(
-                !httpServerToggleInProgress && (shouldShowStop || canStartLocalServer));
+                !httpServerToggleInProgress && !sharedBusy && (shouldShowStop || canStartLocalServer));
             startHttpServerButton.tooltip = httpLocalSelected
                 ? (canStartLocalServer
                     ? string.Empty
                     : localUrlError ?? $"HTTP Local requires a loopback URL ({HttpEndpointUtility.GetHttpLocalHostRequirementText()}).")
                 : string.Empty;
+        }
+
+        private void UpdateServerProgressLabel(bool visible, string text)
+        {
+            if (serverProgressLabel == null)
+            {
+                return;
+            }
+
+            serverProgressLabel.style.display = visible ? DisplayStyle.Flex : DisplayStyle.None;
+            if (visible)
+            {
+                serverProgressLabel.text = text ?? string.Empty;
+            }
+        }
+
+        private static string FormatProgressText(ServerOperationPhase phase, double elapsedSeconds)
+        {
+            string stage = phase switch
+            {
+                ServerOperationPhase.PreparingEnvironment => "Preparing environment…",
+                ServerOperationPhase.CheckingCache => "Checking local cache…",
+                ServerOperationPhase.DownloadingPackages => "Downloading server packages…",
+                ServerOperationPhase.InstallingPackages => "Installing server packages…",
+                ServerOperationPhase.StartingServer => "Starting server…",
+                ServerOperationPhase.WaitingForServer => "Waiting for server…",
+                ServerOperationPhase.ConnectingSession => "Connecting session…",
+                ServerOperationPhase.StoppingServer => "Stopping server…",
+                ServerOperationPhase.DisconnectingSession => "Disconnecting…",
+                _ => "Starting server…"
+            };
+
+            int seconds = (int)Math.Floor(elapsedSeconds);
+            return seconds >= 1 ? $"{stage} ({seconds}s)" : stage;
         }
 
         private void RefreshHttpUi()
@@ -701,60 +767,34 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
 
         private async void OnHttpServerToggleClicked()
         {
-            if (httpServerToggleInProgress)
+            if (httpServerToggleInProgress || McpServerStatusService.IsOperationInProgress)
             {
                 return;
             }
 
-            var bridgeService = MCPServiceLocator.Bridge;
             httpServerToggleInProgress = true;
             startHttpServerButton?.SetEnabled(false);
 
             try
             {
-                // Check if a local server is running.
-                bool serverRunning = IsHttpLocalSelected() && MCPServiceLocator.Server.IsLocalHttpServerReachable();
+                bool serverRunning = false;
+                if (IsHttpLocalSelected())
+                {
+                    serverRunning = MCPServiceLocator.Server is ServerManagementService concreteServer
+                        ? await concreteServer.IsLocalHttpServerReachableAsync(timeoutMs: 200)
+                        : MCPServiceLocator.Server.IsLocalHttpServerReachable();
+                }
 
                 if (serverRunning)
                 {
                     stoppingHttpServer = true;
                     UpdateStartHttpButtonState();
-                    HttpAutoStartHandler.CancelPendingReconnect();
-                    bool stopped = await StopHttpServerAsync(MCPServiceLocator.Server, bridgeService);
-                    if (stopped)
-                    {
-                        McpLog.Info("Server stopped");
-                    }
-                    else
-                    {
-                        McpLog.Warn("Could not confirm HTTP server shutdown. If you started it manually, stop it in its terminal.");
-                    }
+                    await McpServerStatusService.StopLocalServerAsync(showDialogs: true);
                 }
                 else
                 {
-                    // Start Server: launch the local HTTP server.
-                    // When WE start the server, auto-start our session (we clearly want to use it).
-                    // This differs from detecting an already-running server, where we require manual session start.
-                    if (!TryGetLocalHttpLaunchPolicy(out _, out string localPolicyError))
-                    {
-                        string errorMsg = localPolicyError ?? "HTTP Local URL is blocked by current security settings.";
-                        EditorUtility.DisplayDialog("Cannot Start HTTP Server", errorMsg, "OK");
-                        McpLog.Warn($"Start server blocked by local URL security policy: {errorMsg}");
-                        return;
-                    }
-
-                    // Reflect the transient "Starting…" state on the button before the (possibly long) launch.
                     UpdateStartHttpButtonState();
-
-                    bool serverStarted = MCPServiceLocator.Server.StartLocalHttpServer();
-                    if (serverStarted)
-                    {
-                        await TryAutoStartSessionAsync();
-                    }
-                    else
-                    {
-                        McpLog.Warn("Failed to start local HTTP server");
-                    }
+                    await McpServerStatusService.StartLocalServerAndConnectAsync(quiet: false, showDialogs: true);
                 }
             }
             catch (Exception ex)
@@ -768,57 +808,6 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
                 httpServerToggleInProgress = false;
                 RefreshHttpUi();
                 UpdateConnectionStatus();
-            }
-        }
-
-        private async Task TryAutoStartSessionAsync()
-        {
-            // Wait for the HTTP server to become ready, then start the session.
-            // This is called when THIS instance starts the server (not when detecting an external server).
-            // Patience: keep polling reachability while the launched process is alive; declare failure only
-            // when the process exits without the port coming up, or a generous hard cap is reached.
-            var server = MCPServiceLocator.Server;
-            var bridgeService = MCPServiceLocator.Bridge;
-            string url = HttpEndpointUtility.GetLocalBaseUrl();
-
-            var pollDelay = TimeSpan.FromMilliseconds(500);
-            var hardCap = TimeSpan.FromMinutes(5);
-            double startTime = EditorApplication.timeSinceStartup;
-
-            while (true)
-            {
-                if (server.IsLocalHttpServerReachable())
-                {
-                    McpLog.Info($"Server ready on {url}");
-                    bool started = await bridgeService.StartAsync();
-                    if (started)
-                    {
-                        McpLog.Info("Session connected");
-                        await VerifyBridgeConnectionAsync();
-                        UpdateConnectionStatus();
-                        return;
-                    }
-                }
-
-                bool processAlive = server.IsManagedServerLaunchProcessAlive();
-                double elapsed = EditorApplication.timeSinceStartup - startTime;
-
-                if ((!processAlive && elapsed > 1.0) || elapsed > hardCap.TotalSeconds)
-                {
-                    // Last-resort connect attempt in case reachability detection missed a live server.
-                    if (await bridgeService.StartAsync())
-                    {
-                        McpLog.Info("Session connected");
-                        await VerifyBridgeConnectionAsync();
-                        UpdateConnectionStatus();
-                        return;
-                    }
-
-                    server.LogLocalHttpServerLaunchFailure();
-                    return;
-                }
-
-                await Task.Delay(pollDelay);
             }
         }
 

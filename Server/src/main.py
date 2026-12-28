@@ -1,3 +1,11 @@
+import os
+
+# Skip FastMCP's blocking PyPI update check, ASCII banner, and Rich logging overhead
+# by default. These must be set before any module transitively imports `fastmcp`.
+os.environ.setdefault("FASTMCP_SHOW_SERVER_BANNER", "false")
+os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
+os.environ.setdefault("FASTMCP_ENABLE_RICH_LOGGING", "false")
+
 from starlette.background import BackgroundTask
 from starlette.requests import Request
 from transport.unity_instance_middleware import (
@@ -103,11 +111,9 @@ try:
         _file_path, maxBytes=512*1024, backupCount=2, encoding="utf-8")
     _fh.setFormatter(logging.Formatter(config.log_format))
     _fh.setLevel(getattr(logging, config.log_level))
-    logger.addHandler(_fh)
-    logger.propagate = False  # Prevent double logging to root logger
-    # Add file handler to root logger so __name__-based loggers (e.g. utils.focus_nudge,
-    # services.tools.run_tests) also write to the log file. Named loggers with
-    # propagate=False won't double-log.
+    # Attach the rotating file handler to the root logger once so both `logger`
+    # ("mcp-for-unity-server") and `__name__`-based loggers write once to the log file
+    # and once to root's stderr StreamHandler (used by headless launch logs and pytest caplog).
     logging.getLogger().addHandler(_fh)
     # Also route telemetry logger to the same rotating file and normal level
     try:
@@ -221,9 +227,14 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     try:
         skip_connect = os.environ.get(
             "UNITY_MCP_SKIP_STARTUP_CONNECT", "").lower() in ("1", "true", "yes", "on")
+        is_http_transport = (config.transport_mode or "stdio").lower() == "http"
         if skip_connect:
             logger.info(
                 "Skipping Unity connection on startup (UNITY_MCP_SKIP_STARTUP_CONNECT=1)")
+        elif is_http_transport:
+            # HTTP mode receives Unity connections via WebSocket (/hub/plugin); scanning
+            # legacy stdio TCP status files on startup only delays port readiness.
+            logger.debug("HTTP transport: skipping legacy TCP startup discovery")
         else:
             # Initialize connection pool and discover instances
             _unity_connection_pool = get_unity_connection_pool()
@@ -956,10 +967,10 @@ Examples:
         or os.environ.get("UNITY_MCP_PROJECT_SCOPED_TOOLS", "").lower() in ("true", "1", "yes", "on")
     )
 
-    # If not explicitly set, check Unity status files for the default instance.
-    # In stdio mode there is typically only one instance, so "first match wins" is fine.
+    # If not explicitly set, check Unity status files for the default instance in stdio mode.
+    # HTTP mode receives Unity connections over WebSocket (/hub/plugin) rather than legacy TCP status files.
     project_scoped_tools = project_scoped_tools_explicit
-    if not project_scoped_tools_explicit:
+    if not project_scoped_tools_explicit and config.transport_mode != "http":
         try:
             from transport.legacy.unity_connection import get_unity_connection_pool
             pool = get_unity_connection_pool()
@@ -990,11 +1001,17 @@ Examples:
         port = args.http_port or _env_port or parsed_url.port or 8080
         logger.info(f"Starting FastMCP with HTTP transport on {host}:{port}")
         if not _managed_http_token():
-            mcp.run(transport=transport, host=host, port=port)
+            mcp.run(transport=transport, host=host, port=port, show_banner=False)
             return
         try:
             # FastMCP defaults to cancelling pending WebSocket closes immediately.
-            mcp.run(transport=transport, host=host, port=port, uvicorn_config={"timeout_graceful_shutdown": 1})
+            mcp.run(
+                transport=transport,
+                host=host,
+                port=port,
+                show_banner=False,
+                uvicorn_config={"timeout_graceful_shutdown": 1},
+            )
         except (asyncio.CancelledError, KeyboardInterrupt):
             # Uvicorn replays SIGINT after cleanup. Preserve external interrupts.
             if not _managed_shutdown_complete:
@@ -1002,7 +1019,7 @@ Examples:
     else:
         # Use stdio transport for traditional MCP
         logger.info("Starting FastMCP with stdio transport")
-        mcp.run(transport='stdio')
+        mcp.run(transport='stdio', show_banner=False)
 
 
 # Run the server

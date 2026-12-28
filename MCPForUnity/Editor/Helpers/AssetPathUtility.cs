@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 using MCPForUnity.Editor.Constants;
 using MCPForUnity.Editor.Services;
 using Newtonsoft.Json.Linq;
@@ -15,6 +16,20 @@ namespace MCPForUnity.Editor.Helpers
     /// </summary>
     public static class AssetPathUtility
     {
+        private static string _cachedPackageRoot;
+        private static bool _packageRootCached;
+        private static string _cachedPackageJsonRaw;
+        private static bool _packageJsonCached;
+        private static string _cachedPackageVersion;
+
+        internal static void InvalidatePackageMetadataCache()
+        {
+            _packageRootCached = false;
+            _cachedPackageRoot = null;
+            _packageJsonCached = false;
+            _cachedPackageJsonRaw = null;
+            _cachedPackageVersion = null;
+        }
         /// <summary>
         /// Normalizes path separators to forward slashes without modifying the path structure.
         /// Use this for non-asset paths (e.g., file system paths, relative directories).
@@ -105,13 +120,20 @@ namespace MCPForUnity.Editor.Helpers
         /// <returns>The package root path (virtual for PM, absolute for Asset Store), or null if not found</returns>
         public static string GetMcpPackageRootPath()
         {
+            if (_packageRootCached && !string.IsNullOrEmpty(_cachedPackageRoot))
+            {
+                return _cachedPackageRoot;
+            }
+
             try
             {
                 // Try Package Manager first (registry and local installs)
                 var packageInfo = PackageInfo.FindForAssembly(typeof(AssetPathUtility).Assembly);
                 if (packageInfo != null && !string.IsNullOrEmpty(packageInfo.assetPath))
                 {
-                    return packageInfo.assetPath;
+                    _cachedPackageRoot = packageInfo.assetPath;
+                    _packageRootCached = true;
+                    return _cachedPackageRoot;
                 }
 
                 // Fallback to AssetDatabase for Asset Store installs (Assets/MCPForUnity)
@@ -131,7 +153,9 @@ namespace MCPForUnity.Editor.Helpers
 
                 if (editorIndex >= 0)
                 {
-                    return scriptPath.Substring(0, editorIndex);
+                    _cachedPackageRoot = scriptPath.Substring(0, editorIndex);
+                    _packageRootCached = true;
+                    return _cachedPackageRoot;
                 }
 
                 McpLog.Warn($"Could not determine package root from script path: {scriptPath}");
@@ -153,6 +177,13 @@ namespace MCPForUnity.Editor.Helpers
         {
             try
             {
+                if (_packageJsonCached)
+                {
+                    return string.IsNullOrEmpty(_cachedPackageJsonRaw)
+                        ? null
+                        : JObject.Parse(_cachedPackageJsonRaw);
+                }
+
                 string packageRoot = GetMcpPackageRootPath();
                 if (string.IsNullOrEmpty(packageRoot))
                 {
@@ -193,7 +224,10 @@ namespace MCPForUnity.Editor.Helpers
                 }
 
                 string json = File.ReadAllText(packageJsonPath);
-                return JObject.Parse(json);
+                var parsed = JObject.Parse(json);
+                _cachedPackageJsonRaw = json;
+                _packageJsonCached = true;
+                return parsed;
             }
             catch (Exception ex)
             {
@@ -450,17 +484,36 @@ namespace MCPForUnity.Editor.Helpers
             return IsLocalServerPath();
         }
 
+        private static readonly object OfflineProbeLock = new object();
         private static bool _offlineCacheResult;
-        private static double _offlineCacheTimestamp = -999;
-        private const double OfflineCacheTtlSeconds = 30.0;
+        private static bool _offlineCacheValid;
+        private static string _offlineCacheKey;
+        private static DateTime _offlineCacheUtc = DateTime.MinValue;
+        private static Task<bool> _offlineProbeInFlight;
+        private static string _offlineProbeInFlightKey;
+        private static readonly TimeSpan OfflineCacheTtl = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// Clears the cached offline probe state (e.g., after clearing uv cache or changing server source).
+        /// </summary>
+        public static void InvalidateOfflineProbeCache()
+        {
+            lock (OfflineProbeLock)
+            {
+                _offlineCacheValid = false;
+                _offlineCacheResult = false;
+                _offlineCacheKey = null;
+                _offlineCacheUtc = DateTime.MinValue;
+                _offlineProbeInFlight = null;
+                _offlineProbeInFlightKey = null;
+            }
+        }
 
         /// <summary>
         /// Determines whether uvx should use --offline mode for faster startup.
-        /// Runs a lightweight probe (uvx --offline ... mcp-for-unity --help) with a 3-second timeout
-        /// to check if the package is already cached. If cached, --offline skips the network
-        /// dependency check that can hang for 30+ seconds on poor connections.
+        /// Uses a non-blocking cached probe (uvx --offline ... python -c "import sys") so the Unity
+        /// main thread is never stalled by subprocess execution during UI refreshes.
         /// Returns false if force refresh is enabled (new download needed).
-        /// The result is cached for 30 seconds to avoid redundant subprocess spawns.
         /// Must be called on the main thread (reads EditorPrefs).
         /// </summary>
         public static bool ShouldUseUvxOffline()
@@ -470,38 +523,127 @@ namespace MCPForUnity.Editor.Helpers
             return GetCachedOfflineProbeResult();
         }
 
-        private static bool GetCachedOfflineProbeResult()
+        /// <summary>
+        /// Ensures an offline cache probe has completed without blocking the Unity main thread.
+        /// Captures main-thread state up front, then runs the lightweight probe on a worker thread.
+        /// </summary>
+        internal static Task<bool> EnsureOfflineProbeAsync(bool forceProbe = false)
         {
-            double now = EditorApplication.timeSinceStartup;
-            if (now - _offlineCacheTimestamp < OfflineCacheTtlSeconds)
-                return _offlineCacheResult;
+            if (ShouldForceUvxRefresh())
+            {
+                return Task.FromResult(false);
+            }
 
-            bool result = RunOfflineProbe();
-            _offlineCacheResult = result;
-            _offlineCacheTimestamp = now;
-            return result;
+            if (!TryCaptureOfflineProbeParams(out string uvxPath, out string fromArgs, out string cacheKey))
+            {
+                return Task.FromResult(false);
+            }
+
+            lock (OfflineProbeLock)
+            {
+                if (!forceProbe
+                    && _offlineCacheValid
+                    && string.Equals(_offlineCacheKey, cacheKey, StringComparison.Ordinal)
+                    && (DateTime.UtcNow - _offlineCacheUtc) < OfflineCacheTtl)
+                {
+                    return Task.FromResult(_offlineCacheResult);
+                }
+
+                if (_offlineProbeInFlight != null
+                    && !_offlineProbeInFlight.IsCompleted
+                    && string.Equals(_offlineProbeInFlightKey, cacheKey, StringComparison.Ordinal))
+                {
+                    return _offlineProbeInFlight;
+                }
+
+                _offlineProbeInFlightKey = cacheKey;
+                _offlineProbeInFlight = Task.Run(() => ExecuteOfflineProbe(cacheKey, uvxPath, fromArgs));
+                return _offlineProbeInFlight;
+            }
         }
 
-        private static bool RunOfflineProbe()
+        private static bool GetCachedOfflineProbeResult()
         {
+            if (!TryCaptureOfflineProbeParams(out string uvxPath, out string fromArgs, out string cacheKey))
+            {
+                return false;
+            }
+
+            lock (OfflineProbeLock)
+            {
+                bool sameKey = _offlineCacheValid && string.Equals(_offlineCacheKey, cacheKey, StringComparison.Ordinal);
+                bool fresh = sameKey && (DateTime.UtcNow - _offlineCacheUtc) < OfflineCacheTtl;
+                if (fresh)
+                {
+                    return _offlineCacheResult;
+                }
+
+                // Trigger a deduplicated background probe without blocking the Unity Editor main thread.
+                if (_offlineProbeInFlight == null
+                    || _offlineProbeInFlight.IsCompleted
+                    || !string.Equals(_offlineProbeInFlightKey, cacheKey, StringComparison.Ordinal))
+                {
+                    _offlineProbeInFlightKey = cacheKey;
+                    _offlineProbeInFlight = Task.Run(() => ExecuteOfflineProbe(cacheKey, uvxPath, fromArgs));
+                }
+
+                return sameKey && _offlineCacheResult;
+            }
+        }
+
+        private static bool TryCaptureOfflineProbeParams(out string uvxPath, out string fromArgs, out string cacheKey)
+        {
+            uvxPath = null;
+            fromArgs = null;
+            cacheKey = null;
+
             try
             {
-                string uvxPath = MCPServiceLocator.Paths.GetUvxPath();
+                uvxPath = MCPServiceLocator.Paths.GetUvxPath();
                 // A cache check must not run a different executable when an explicit override failed.
                 if (string.IsNullOrEmpty(uvxPath) || MCPServiceLocator.Paths.HasUvxPathFallback)
+                {
                     return false;
+                }
 
-                string fromArgs = GetBetaServerFromArgs(quoteFromPath: false);
-                string probeArgs = string.IsNullOrEmpty(fromArgs)
-                    ? "--offline mcp-for-unity --help"
-                    : $"--offline {fromArgs} mcp-for-unity --help";
-
-                return ExecPath.TryRun(uvxPath, probeArgs, null, out _, out _, timeoutMs: 3000);
+                fromArgs = GetBetaServerFromArgs(quoteFromPath: true);
+                cacheKey = uvxPath + "|" + fromArgs;
+                return true;
             }
             catch
             {
                 return false;
             }
+        }
+
+        private static bool ExecuteOfflineProbe(string cacheKey, string uvxPath, string fromArgs)
+        {
+            bool result = false;
+            try
+            {
+                // Run a minimal Python no-op inside the resolved uvx environment instead of
+                // `mcp-for-unity --help`: the old probe imported the entire FastMCP/Starlette
+                // stack and routinely exceeded its 3s timeout, forcing online PyPI checks.
+                string probeArgs = string.IsNullOrEmpty(fromArgs)
+                    ? "--offline --from mcpforunityserver python -c \"import sys\""
+                    : $"--offline {fromArgs} python -c \"import sys\"";
+
+                result = ExecPath.TryRun(uvxPath, probeArgs, null, out _, out _, timeoutMs: 4000);
+            }
+            catch
+            {
+                result = false;
+            }
+
+            lock (OfflineProbeLock)
+            {
+                _offlineCacheKey = cacheKey;
+                _offlineCacheResult = result;
+                _offlineCacheValid = true;
+                _offlineCacheUtc = DateTime.UtcNow;
+            }
+
+            return result;
         }
 
         /// <summary>
@@ -621,6 +763,11 @@ namespace MCPForUnity.Editor.Helpers
         /// <returns>Version string, or "unknown" if not found</returns>
         public static string GetPackageVersion()
         {
+            if (!string.IsNullOrEmpty(_cachedPackageVersion))
+            {
+                return _cachedPackageVersion;
+            }
+
             try
             {
                 var packageJson = GetPackageJson();
@@ -630,7 +777,12 @@ namespace MCPForUnity.Editor.Helpers
                 }
 
                 string version = packageJson["version"]?.ToString();
-                return string.IsNullOrEmpty(version) ? "unknown" : version;
+                if (!string.IsNullOrEmpty(version))
+                {
+                    _cachedPackageVersion = version;
+                    return version;
+                }
+                return "unknown";
             }
             catch (Exception ex)
             {

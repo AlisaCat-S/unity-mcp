@@ -263,6 +263,14 @@ def cmd_build(args: argparse.Namespace) -> int:
         ignore=shutil.ignore_patterns(".git", ".DS_Store", "Thumbs.db"),
     )
 
+    gh_owner, _, gh_repo_name = gh_repo.partition("/")
+    default_listing_url = (
+        f"https://{gh_owner.lower()}.github.io/{gh_repo_name}/index.json"
+        if gh_owner and gh_repo_name
+        else ""
+    )
+    listing_url = config.get("vpmListingUrl") or default_listing_url
+
     pkg_manifest = dict(upstream_manifest)
     pkg_manifest["name"] = package_name
     pkg_manifest["version"] = version
@@ -271,6 +279,8 @@ def cmd_build(args: argparse.Namespace) -> int:
     pkg_manifest["vpmDependencies"] = dict(config.get("vpmDependencies", {}))
     pkg_manifest["hideInEditor"] = bool(config.get("hideInEditor", False))
     pkg_manifest["mcpServerPackageSource"] = wheel_url
+    if listing_url:
+        pkg_manifest["vpmListingUrl"] = listing_url
     pkg_manifest["author"] = {
         "name": repo_author,
         "url": f"https://github.com/{gh_repo}",

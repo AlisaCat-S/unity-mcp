@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 using MCPForUnity.Editor.Constants;
 using MCPForUnity.Editor.Helpers;
@@ -124,6 +125,8 @@ namespace MCPForUnity.Editor.Services
 
                 if (success)
                 {
+                    AssetPathUtility.InvalidateOfflineProbeCache();
+                    LocalServerRuntime.ClearCachedRuntimes();
                     McpLog.Info($"uv cache cleared successfully: {stdout}");
                     return true;
                 }
@@ -250,10 +253,16 @@ namespace MCPForUnity.Editor.Services
             string instanceToken = Guid.NewGuid().ToString("N");
             string pidFilePath = portForPid > 0 ? GetLocalHttpServerPidFilePath(portForPid) : null;
 
-            string launchCommand = displayCommand;
+            // If using the default command builder and a persistent runtime is already cached
+            // for this exact pinned version, launch it directly to avoid uvx overhead.
+            string baseLaunchCommand = TryBuildCachedRuntimeCommand(baseUrlForPid, out string fastCmd)
+                ? fastCmd
+                : displayCommand;
+
+            string launchCommand = baseLaunchCommand;
             if (!string.IsNullOrEmpty(pidFilePath))
             {
-                launchCommand = $"{displayCommand} --pidfile {QuoteIfNeeded(pidFilePath)} --unity-instance-token {instanceToken}";
+                launchCommand = $"{baseLaunchCommand} --pidfile {QuoteIfNeeded(pidFilePath)} --unity-instance-token {instanceToken}";
             }
 
             // First-time-only confirmation. Subsequent launches (and the quiet auto-start path) skip the dialog.
@@ -273,7 +282,211 @@ namespace MCPForUnity.Editor.Services
             }
 
             string launchLog = portForPid > 0 ? GetLocalHttpServerLaunchLogPath(portForPid) : null;
+            return LaunchHeadlessServerProcess(launchCommand, uriForPid, pidFilePath, instanceToken, launchLog, quiet, truncateLog: true);
+        }
 
+        /// <summary>
+        /// Asynchronously prepares (if needed) and starts the local HTTP server without blocking
+        /// the Unity main thread. Uses a persistent per-version runtime when eligible so repeat
+        /// launches bypass uvx resolution and network checks entirely.
+        /// </summary>
+        internal async Task<bool> StartLocalHttpServerAsync(
+            bool quiet = false,
+            Action<LocalRuntimePrepStage> onRuntimePrepStage = null,
+            Action onLaunchingProcess = null,
+            CancellationToken cancellationToken = default)
+        {
+            // Main thread: capture settings, clean local build artifacts, and check confirmation dialog.
+            AssetPathUtility.CleanLocalServerBuildArtifacts();
+
+            if (!TryGetLocalHttpServerCommandParts(out string uvxFileName, out _, out string displayCommand, out string error))
+            {
+                if (!quiet)
+                {
+                    EditorUtility.DisplayDialog(
+                        "Cannot Start HTTP Server",
+                        error ?? "The server command could not be constructed with the current settings.",
+                        "OK");
+                }
+                return false;
+            }
+
+            string httpUrl = HttpEndpointUtility.GetLocalBaseUrl();
+            Uri.TryCreate(httpUrl, UriKind.Absolute, out var uri);
+            int port = uri?.Port ?? 0;
+
+            // First-time-only confirmation before starting any background work.
+            if (!quiet && !EditorPrefs.GetBool(EditorPrefKeys.HttpServerLaunchConfirmed, false))
+            {
+                if (!EditorUtility.DisplayDialog(
+                    "Start Local HTTP Server",
+                    "Start the local MCP server in the background?\n\n" +
+                    "It launches headless (no terminal window) and logs progress to the Unity Console. " +
+                    "This confirmation is shown only once.",
+                    "Start",
+                    "Cancel"))
+                {
+                    return false;
+                }
+                try { EditorPrefs.SetBool(EditorPrefKeys.HttpServerLaunchConfirmed, true); } catch { }
+            }
+
+            // Fast non-blocking port check off the main thread; only inspect PIDs if the port responds.
+            if (port > 0 && await IsLocalHttpServerReachableAsync(timeoutMs: 150))
+            {
+                try
+                {
+                    var remaining = GetListeningProcessIdsForPort(port);
+                    if (remaining.Count > 0)
+                    {
+                        if (!quiet)
+                        {
+                            EditorUtility.DisplayDialog(
+                                "Port In Use",
+                                $"Cannot start the local HTTP server because port {port} is already in use by PID(s): " +
+                                $"{string.Join(", ", remaining)}\n\n" +
+                                $"{ProductInfo.ProductName} will not terminate unrelated processes. Stop the owning process manually or change the HTTP URL.",
+                                "OK");
+                        }
+                        return false;
+                    }
+                }
+                catch { }
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            string launchLog = port > 0 ? GetLocalHttpServerLaunchLogPath(port) : null;
+            string effectiveLog = launchLog ?? Path.Combine(Path.GetTempPath(), "mcp-for-unity-server-launch.log");
+            TruncateLaunchLog(launchLog);
+
+            bool forceRefresh = AssetPathUtility.ShouldForceUvxRefresh();
+            string packageSource = AssetPathUtility.GetMcpServerPackageSource();
+            string extraPathPrepend = GetPlatformSpecificPathPrepend();
+            string baseLaunchCommand = null;
+
+            bool allowPersistentRuntime = _commandBuilder.GetType() == typeof(ServerCommandBuilder)
+                && !forceRefresh
+                && LocalServerRuntime.IsCacheablePackageSource(packageSource);
+
+            if (allowPersistentRuntime)
+            {
+                if (!LocalServerRuntime.TryGetReadyExecutable(packageSource, out string runtimeExe))
+                {
+                    string uvPath = BuildUvPathFromUvx(uvxFileName);
+                    runtimeExe = await LocalServerRuntime.EnsureReadyAsync(
+                        uvPath,
+                        packageSource,
+                        extraPathPrepend,
+                        effectiveLog,
+                        onRuntimePrepStage,
+                        cancellationToken);
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                if (!string.IsNullOrEmpty(runtimeExe))
+                {
+                    baseLaunchCommand = BuildDirectRuntimeCommand(runtimeExe, httpUrl);
+                }
+            }
+
+            if (string.IsNullOrEmpty(baseLaunchCommand))
+            {
+                // Fallback to uvx: resolve offline cache off the main thread so --offline is accurate.
+                if (!forceRefresh)
+                {
+                    await AssetPathUtility.EnsureOfflineProbeAsync();
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return false;
+                    }
+                    if (TryGetLocalHttpServerCommandParts(out _, out _, out string refreshedCommand, out _))
+                    {
+                        displayCommand = refreshedCommand;
+                    }
+                }
+                baseLaunchCommand = displayCommand;
+            }
+
+            string instanceToken = Guid.NewGuid().ToString("N");
+            string pidFilePath = port > 0 ? GetLocalHttpServerPidFilePath(port) : null;
+            string launchCommand = string.IsNullOrEmpty(pidFilePath)
+                ? baseLaunchCommand
+                : $"{baseLaunchCommand} --pidfile {QuoteIfNeeded(pidFilePath)} --unity-instance-token {instanceToken}";
+
+            onLaunchingProcess?.Invoke();
+
+            return LaunchHeadlessServerProcess(
+                launchCommand,
+                uri,
+                pidFilePath,
+                instanceToken,
+                launchLog,
+                quiet,
+                truncateLog: false);
+        }
+
+        private bool TryBuildCachedRuntimeCommand(string httpUrl, out string command)
+        {
+            command = null;
+            if (_commandBuilder.GetType() != typeof(ServerCommandBuilder))
+            {
+                return false;
+            }
+
+            if (AssetPathUtility.ShouldForceUvxRefresh())
+            {
+                return false;
+            }
+
+            string packageSource = AssetPathUtility.GetMcpServerPackageSource();
+            if (!LocalServerRuntime.TryGetReadyExecutable(packageSource, out string runtimeExe))
+            {
+                return false;
+            }
+
+            command = BuildDirectRuntimeCommand(runtimeExe, httpUrl);
+            return true;
+        }
+
+        private string BuildDirectRuntimeCommand(string runtimeExe, string httpUrl)
+        {
+            bool projectScopedTools = EditorPrefs.GetBool(EditorPrefKeys.ProjectScopedToolsLocalHttp, true);
+            string scopedFlag = projectScopedTools ? " --project-scoped-tools" : string.Empty;
+            return $"{QuoteIfNeeded(runtimeExe)} --transport http --http-url {httpUrl}{scopedFlag}";
+        }
+
+        private static void TruncateLaunchLog(string launchLog)
+        {
+            if (string.IsNullOrEmpty(launchLog))
+            {
+                return;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(launchLog));
+                File.WriteAllText(launchLog, string.Empty);
+            }
+            catch { }
+        }
+
+        private bool LaunchHeadlessServerProcess(
+            string launchCommand,
+            Uri uriForPid,
+            string pidFilePath,
+            string instanceToken,
+            string launchLog,
+            bool quiet,
+            bool truncateLog)
+        {
             try
             {
                 // Clear any stale handshake state from prior launches.
@@ -291,17 +504,12 @@ namespace MCPForUnity.Editor.Services
                 catch { }
 
                 // Truncate the launch log so the tail always reflects the current launch.
-                if (!string.IsNullOrEmpty(launchLog))
+                if (truncateLog)
                 {
-                    try
-                    {
-                        Directory.CreateDirectory(Path.GetDirectoryName(launchLog));
-                        File.WriteAllText(launchLog, string.Empty);
-                    }
-                    catch { }
+                    TruncateLaunchLog(launchLog);
                 }
 
-                McpLog.Info("Starting local HTTP server… (first run may take a minute while dependencies install)");
+                McpLog.Info("Starting local HTTP server…");
 
                 // Launch the server headless (no terminal window); stdout+stderr go to the launch log.
                 string effectiveLog = launchLog ?? Path.Combine(Path.GetTempPath(), "mcp-for-unity-server-launch.log");
@@ -309,16 +517,20 @@ namespace MCPForUnity.Editor.Services
 
                 // The headless shell is not a login shell, so it does not inherit the user's
                 // profile PATH (on macOS, GUI-launched Unity has a minimal PATH). Prepend the
-                // platform uv/uvx locations so a bare `uvx`/`uv` resolves the same way the old
-                // terminal (login shell) launch did.
+                // platform uv/uvx locations using case-aware lookup (Mono on Windows uses "Path").
                 string extraPathPrepend = GetPlatformSpecificPathPrepend();
                 if (!string.IsNullOrEmpty(extraPathPrepend))
                 {
-                    string currentPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-                    startInfo.EnvironmentVariables["PATH"] = string.IsNullOrEmpty(currentPath)
-                        ? extraPathPrepend
-                        : (extraPathPrepend + Path.PathSeparator + currentPath);
+                    LocalServerRuntime.SetPathVariable(startInfo, extraPathPrepend);
                 }
+
+                // Speed up Python server startup: skip FastMCP PyPI update check, ASCII banner,
+                // Rich logging overhead, and legacy stdio TCP scanning in HTTP mode.
+                startInfo.EnvironmentVariables["FASTMCP_SHOW_SERVER_BANNER"] = "false";
+                startInfo.EnvironmentVariables["FASTMCP_CHECK_FOR_UPDATES"] = "off";
+                startInfo.EnvironmentVariables["FASTMCP_ENABLE_RICH_LOGGING"] = "false";
+                startInfo.EnvironmentVariables["UNITY_MCP_SKIP_STARTUP_CONNECT"] = "1";
+                startInfo.EnvironmentVariables["PYTHONUNBUFFERED"] = "1";
 
                 _lastLaunchedProcess = System.Diagnostics.Process.Start(startInfo);
                 if (!string.IsNullOrEmpty(pidFilePath))
@@ -553,6 +765,36 @@ namespace MCPForUnity.Editor.Services
 
         public bool IsLocalHttpServerReachable()
         {
+            if (!TryGetLocalProbeTarget(out string host, out int port))
+            {
+                return false;
+            }
+
+            // 250ms, not 50ms: on a machine busy with test runs or domain reloads a 50ms
+            // connect wait produces false "server gone" readings that tore down healthy
+            // sessions via the orphaned-session detector (#1207).
+            return TryConnectToLocalPortAsync(host, port, timeoutMs: 250).GetAwaiter().GetResult();
+        }
+
+        /// <summary>
+        /// Non-blocking reachability probe safe to call from Editor UI ticks without stalling
+        /// the Unity main thread. Must be invoked on the main thread (reads EditorPrefs),
+        /// while the socket connect runs on a background thread pool worker.
+        /// </summary>
+        internal Task<bool> IsLocalHttpServerReachableAsync(int timeoutMs = 250)
+        {
+            if (!TryGetLocalProbeTarget(out string host, out int port))
+            {
+                return Task.FromResult(false);
+            }
+
+            return Task.Run(() => TryConnectToLocalPortAsync(host, port, timeoutMs));
+        }
+
+        private static bool TryGetLocalProbeTarget(out string host, out int port)
+        {
+            host = null;
+            port = 0;
             try
             {
                 string httpUrl = HttpEndpointUtility.GetLocalBaseUrl();
@@ -566,10 +808,9 @@ namespace MCPForUnity.Editor.Services
                     return false;
                 }
 
-                // 250ms, not 50ms: on a machine busy with test runs or domain reloads a 50ms
-                // connect wait produces false "server gone" readings that tore down healthy
-                // sessions via the orphaned-session detector (#1207).
-                return TryConnectToLocalPort(uri.Host, uri.Port, timeoutMs: 250);
+                host = uri.Host;
+                port = uri.Port;
+                return true;
             }
             catch
             {
@@ -577,45 +818,75 @@ namespace MCPForUnity.Editor.Services
             }
         }
 
-        private static bool TryConnectToLocalPort(string host, int port, int timeoutMs)
+        internal static async Task<bool> TryConnectToLocalPortAsync(string host, int port, int timeoutMs)
         {
+            var targets = BuildLocalProbeHosts(host);
+            if (targets.Count == 0)
+            {
+                return false;
+            }
+
+            var clients = new List<TcpClient>(targets.Count);
+            var probeTasks = new List<Task<bool>>(targets.Count);
+
             try
             {
-                // timeoutMs is an overall budget shared across candidate hosts, so a
-                // filtered/dropped first candidate cannot multiply the worst-case wait
-                // (this can run on the editor UI tick).
-                var elapsed = System.Diagnostics.Stopwatch.StartNew();
-                foreach (string target in BuildLocalProbeHosts(host))
+                foreach (string target in targets)
                 {
-                    int remainingMs = timeoutMs - (int)elapsed.ElapsedMilliseconds;
-                    if (remainingMs <= 0)
+                    var client = new TcpClient();
+                    clients.Add(client);
+                    probeTasks.Add(ProbeSingleHostAsync(client, target, port));
+                }
+
+                using var timeoutCts = new CancellationTokenSource();
+                var timeoutTask = Task.Delay(timeoutMs, timeoutCts.Token);
+                var pending = new List<Task>(probeTasks.Count + 1);
+                pending.AddRange(probeTasks);
+                pending.Add(timeoutTask);
+
+                while (pending.Count > 1)
+                {
+                    var completed = await Task.WhenAny(pending).ConfigureAwait(false);
+                    if (ReferenceEquals(completed, timeoutTask))
                     {
-                        break;
+                        return false;
                     }
 
-                    try
+                    pending.Remove(completed);
+                    if (completed is Task<bool> probe && probe.Status == TaskStatus.RanToCompletion && probe.Result)
                     {
-                        using (var client = new TcpClient())
-                        {
-                            var connectTask = client.ConnectAsync(target, port);
-                            if (connectTask.Wait(remainingMs) && client.Connected)
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                    catch
-                    {
-                        // Ignore per-host failures.
+                        timeoutCts.Cancel();
+                        return true;
                     }
                 }
+
+                return false;
             }
             catch
             {
-                // Ignore probe failures and treat as unreachable.
+                return false;
             }
+            finally
+            {
+                foreach (var client in clients)
+                {
+                    try { client.Close(); } catch { }
+                    try { client.Dispose(); } catch { }
+                }
+            }
+        }
 
-            return false;
+        private static async Task<bool> ProbeSingleHostAsync(TcpClient client, string target, int port)
+        {
+            try
+            {
+                await client.ConnectAsync(target, port).ConfigureAwait(false);
+                return client.Connected;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static IReadOnlyList<string> BuildLocalProbeHosts(string host)
@@ -630,14 +901,14 @@ namespace MCPForUnity.Editor.Services
             }
 
             var hosts = new List<string>();
-            AddHostCandidate(hosts, host);
 
             if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
             {
-                // Probe both loopback families for localhost to avoid false negatives on systems where
-                // localhost resolution prefers an address family different from the server bind.
+                // Probe loopback IP literals and localhost in parallel: IP literals connect
+                // immediately without waiting on DNS while preserving localhost compatibility.
                 AddHostCandidate(hosts, "127.0.0.1");
                 AddHostCandidate(hosts, "::1");
+                AddHostCandidate(hosts, "localhost");
             }
             else if (string.Equals(host, "0.0.0.0", StringComparison.OrdinalIgnoreCase))
             {
@@ -647,6 +918,10 @@ namespace MCPForUnity.Editor.Services
                      string.Equals(host, "0:0:0:0:0:0:0:0", StringComparison.OrdinalIgnoreCase))
             {
                 AddHostCandidate(hosts, "::1");
+            }
+            else
+            {
+                AddHostCandidate(hosts, host);
             }
 
             return hosts;

@@ -17,10 +17,53 @@ namespace MCPForUnity.Editor.Services
     public class PathResolverService : IPathResolverService
     {
         private bool _hasUvxPathFallback;
+        private readonly object _cacheLock = new object();
+        private string _cachedSystemUvxPath;
+        private DateTime _cachedSystemUvxUtc = DateTime.MinValue;
+        private bool _hasCachedSystemClaudePath;
+        private string _cachedSystemClaudePath;
+        private string _cachedSystemClaudeEnv;
+        private DateTime _cachedSystemClaudeUtc = DateTime.MinValue;
+        private readonly Dictionary<string, (bool valid, string version, DateTime checkedUtc)> _uvxValidationCache =
+            new Dictionary<string, (bool, string, DateTime)>(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan UvxDiscoveryCacheTtl = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan UvxValidationCacheTtl = TimeSpan.FromMinutes(2);
 
         public bool HasUvxPathOverride => !string.IsNullOrEmpty(EditorPrefs.GetString(EditorPrefKeys.UvxPathOverride, null));
         public bool HasClaudeCliPathOverride => !string.IsNullOrEmpty(EditorPrefs.GetString(EditorPrefKeys.ClaudeCliPathOverride, null));
         public bool HasUvxPathFallback => _hasUvxPathFallback;
+
+        private string ResolveUvxFromSystemCached()
+        {
+            lock (_cacheLock)
+            {
+                if (!string.IsNullOrEmpty(_cachedSystemUvxPath)
+                    && (DateTime.UtcNow - _cachedSystemUvxUtc) < UvxDiscoveryCacheTtl
+                    && File.Exists(_cachedSystemUvxPath))
+                {
+                    return _cachedSystemUvxPath;
+                }
+            }
+
+            string resolved = ResolveUvxFromSystem();
+            lock (_cacheLock)
+            {
+                _cachedSystemUvxPath = resolved;
+                _cachedSystemUvxUtc = DateTime.UtcNow;
+            }
+            return resolved;
+        }
+
+        private void ClearUvxCaches()
+        {
+            lock (_cacheLock)
+            {
+                _cachedSystemUvxPath = null;
+                _cachedSystemUvxUtc = DateTime.MinValue;
+                _uvxValidationCache.Clear();
+            }
+            AssetPathUtility.InvalidateOfflineProbeCache();
+        }
 
         public string GetUvxPath()
         {
@@ -37,7 +80,7 @@ namespace MCPForUnity.Editor.Services
                     return overridePath;
                 }
                 // Override is set but invalid - fall back to system discovery
-                string fallbackPath = ResolveUvxFromSystem();
+                string fallbackPath = ResolveUvxFromSystemCached();
                 if (!string.IsNullOrEmpty(fallbackPath))
                 {
                     _hasUvxPathFallback = true;
@@ -48,7 +91,7 @@ namespace MCPForUnity.Editor.Services
             }
 
             // No override set - try discovery (uvx first, then uv)
-            string discovered = ResolveUvxFromSystem();
+            string discovered = ResolveUvxFromSystemCached();
             if (!string.IsNullOrEmpty(discovered))
             {
                 return discovered;
@@ -92,6 +135,42 @@ namespace MCPForUnity.Editor.Services
 
 
 
+        private string ResolveClaudeFromSystemCached()
+        {
+            string currentEnv = Environment.GetEnvironmentVariable("CLAUDE_CLI") ?? string.Empty;
+            lock (_cacheLock)
+            {
+                if (_hasCachedSystemClaudePath
+                    && string.Equals(_cachedSystemClaudeEnv, currentEnv, StringComparison.Ordinal)
+                    && (DateTime.UtcNow - _cachedSystemClaudeUtc) < UvxDiscoveryCacheTtl
+                    && (string.IsNullOrEmpty(_cachedSystemClaudePath) || File.Exists(_cachedSystemClaudePath)))
+                {
+                    return _cachedSystemClaudePath;
+                }
+            }
+
+            string resolved = ExecPath.ResolveClaude();
+            lock (_cacheLock)
+            {
+                _hasCachedSystemClaudePath = true;
+                _cachedSystemClaudePath = resolved;
+                _cachedSystemClaudeEnv = currentEnv;
+                _cachedSystemClaudeUtc = DateTime.UtcNow;
+            }
+            return resolved;
+        }
+
+        private void ClearClaudeCache()
+        {
+            lock (_cacheLock)
+            {
+                _hasCachedSystemClaudePath = false;
+                _cachedSystemClaudePath = null;
+                _cachedSystemClaudeEnv = null;
+                _cachedSystemClaudeUtc = DateTime.MinValue;
+            }
+        }
+
         public string GetClaudeCliPath()
         {
             // Check override first - only validate if explicitly set
@@ -107,10 +186,9 @@ namespace MCPForUnity.Editor.Services
                 return null;
             }
 
-            // No override: delegate to the shared discovery in ExecPath, which covers the
-            // native-installer, npm, NVM and PATH-scan locations for every platform. Kept in
-            // one place so both call sites (this and ExecPath's own callers) stay in sync.
-            return ExecPath.ResolveClaude();
+            // No override: delegate to the shared discovery in ExecPath (cached with TTL to avoid
+            // spawning repeated `where`/`which` subprocesses on every editor window open or focus).
+            return ResolveClaudeFromSystemCached();
         }
 
         public bool IsPythonDetected()
@@ -143,6 +221,7 @@ namespace MCPForUnity.Editor.Services
             }
 
             EditorPrefs.SetString(EditorPrefKeys.UvxPathOverride, path);
+            ClearUvxCaches();
         }
 
         public void SetClaudeCliPathOverride(string path)
@@ -159,16 +238,19 @@ namespace MCPForUnity.Editor.Services
             }
 
             EditorPrefs.SetString(EditorPrefKeys.ClaudeCliPathOverride, path);
+            ClearClaudeCache();
         }
 
         public void ClearUvxPathOverride()
         {
             EditorPrefs.DeleteKey(EditorPrefKeys.UvxPathOverride);
+            ClearUvxCaches();
         }
 
         public void ClearClaudeCliPathOverride()
         {
             EditorPrefs.DeleteKey(EditorPrefKeys.ClaudeCliPathOverride);
+            ClearClaudeCache();
         }
 
         /// <summary>
@@ -198,9 +280,26 @@ namespace MCPForUnity.Editor.Services
                     uvxPath = fullPath;
                 }
 
+                lock (_cacheLock)
+                {
+                    if (_uvxValidationCache.TryGetValue(uvxPath, out var cached)
+                        && (DateTime.UtcNow - cached.checkedUtc) < UvxValidationCacheTtl
+                        && (!cached.valid || File.Exists(uvxPath)))
+                    {
+                        version = cached.version;
+                        return cached.valid;
+                    }
+                }
+
                 // Use ExecPath.TryRun which properly handles async output reading and timeouts
                 if (!ExecPath.TryRun(uvxPath, "--version", null, out string stdout, out string stderr, 5000))
+                {
+                    lock (_cacheLock)
+                    {
+                        _uvxValidationCache[uvxPath] = (false, null, DateTime.UtcNow);
+                    }
                     return false;
+                }
 
                 // Check stdout first, then stderr (some tools output to stderr)
                 string versionOutput = !string.IsNullOrWhiteSpace(stdout) ? stdout.Trim() : stderr.Trim();
@@ -221,8 +320,17 @@ namespace MCPForUnity.Editor.Services
                             parenIndex >= 0 ? parenIndex : int.MaxValue
                         );
                         version = endIndex < int.MaxValue ? afterCommand.Substring(0, endIndex).Trim() : afterCommand;
+                        lock (_cacheLock)
+                        {
+                            _uvxValidationCache[uvxPath] = (true, version, DateTime.UtcNow);
+                        }
                         return true;
                     }
+                }
+
+                lock (_cacheLock)
+                {
+                    _uvxValidationCache[uvxPath] = (false, null, DateTime.UtcNow);
                 }
             }
             catch

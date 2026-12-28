@@ -48,15 +48,30 @@ namespace MCPForUnity.Editor.Windows
         private VisualElement toolsPanel;
         private VisualElement resourcesPanel;
         private VisualElement assetGenPanel;
+        private VisualElement clientsContainer;
+        private VisualElement depsContainer;
+        private VisualElement advancedContainer;
+        private VisualElement toolsContainer;
+        private VisualElement resourcesContainer;
+        private VisualElement assetGenContainer;
 
+        private string packageBasePath;
         private static readonly HashSet<MCPForUnityEditorWindow> OpenWindows = new();
         private bool guiCreated = false;
+        private bool clientsTabCreated = false;
+        private bool depsTabCreated = false;
+        private bool advancedTabCreated = false;
+        private bool toolsTabCreated = false;
+        private bool resourcesTabCreated = false;
+        private bool assetGenTabCreated = false;
         private bool toolsLoaded = false;
         private bool resourcesLoaded = false;
+        private bool hasCachedHealthStatus = false;
+        private bool cachedHealthIsHealthy = false;
+        private string cachedHealthStatusText = HealthStatus.Unknown;
         private double lastRefreshTime = 0;
         private const double RefreshDebounceSeconds = 0.5;
         private bool updateCheckQueued = false;
-        private bool updateCheckInFlight = false;
 
         private enum ActivePanel
         {
@@ -151,6 +166,7 @@ namespace MCPForUnity.Editor.Windows
                 return;
 
             string basePath = AssetPathUtility.GetMcpPackageRootPath();
+            packageBasePath = basePath;
 
             // Load main window UXML
             var visualTree = AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(
@@ -206,12 +222,12 @@ namespace MCPForUnity.Editor.Windows
             toolsPanel = rootVisualElement.Q<VisualElement>("tools-panel");
             resourcesPanel = rootVisualElement.Q<VisualElement>("resources-panel");
             assetGenPanel = rootVisualElement.Q<VisualElement>("assetgen-panel");
-            var clientsContainer = rootVisualElement.Q<VisualElement>("clients-container");
-            var depsContainer = rootVisualElement.Q<VisualElement>("deps-container");
-            var advancedContainer = rootVisualElement.Q<VisualElement>("advanced-container");
-            var toolsContainer = rootVisualElement.Q<VisualElement>("tools-container");
-            var resourcesContainer = rootVisualElement.Q<VisualElement>("resources-container");
-            var assetGenContainer = rootVisualElement.Q<VisualElement>("assetgen-container");
+            clientsContainer = rootVisualElement.Q<VisualElement>("clients-container");
+            depsContainer = rootVisualElement.Q<VisualElement>("deps-container");
+            advancedContainer = rootVisualElement.Q<VisualElement>("advanced-container");
+            toolsContainer = rootVisualElement.Q<VisualElement>("tools-container");
+            resourcesContainer = rootVisualElement.Q<VisualElement>("resources-container");
+            assetGenContainer = rootVisualElement.Q<VisualElement>("assetgen-container");
 
             if (clientsPanel == null || depsPanel == null || advancedPanel == null || toolsPanel == null || resourcesPanel == null || assetGenPanel == null)
             {
@@ -258,11 +274,64 @@ namespace MCPForUnity.Editor.Windows
             // Initialize version label
             UpdateVersionLabel();
 
+            // Clicking the update banner restarts Unity when an update is ready,
+            // or opens the update page when a manual update is available.
+            if (updateNotification != null)
+            {
+                updateNotification.RegisterCallback<ClickEvent>(_ =>
+                {
+                    if (McpServerStatusService.CurrentAutoUpdateState == AutoUpdateState.PendingRestart)
+                    {
+                        McpServerStatusService.RestartEditorToApplyUpdate();
+                        return;
+                    }
+
+                    if (McpServerStatusService.CurrentAutoUpdateState == AutoUpdateState.Updating)
+                    {
+                        return;
+                    }
+
+                    if (McpServerStatusService.HasUpdateAvailable)
+                    {
+                        string url = McpServerStatusService.GetUpdatePageUrl();
+                        if (!string.IsNullOrEmpty(url))
+                        {
+                            Application.OpenURL(url);
+                        }
+                    }
+                });
+            }
+
+            // Build only the currently active tab on open; other tabs are created lazily
+            // on first selection so opening the main window stays instantaneous.
             SetupTabs();
+
+            guiCreated = true;
+
+            // Mark initial refresh timestamp so an immediate OnFocus doesn't duplicate work.
+            lastRefreshTime = EditorApplication.timeSinceStartup;
+
+            if (MCPServiceLocator.Bridge.IsRunning)
+            {
+                _ = connectionSection?.VerifyBridgeConnectionAsync();
+            }
+
+            ApplySharedUpdateState();
+            QueueUpdateCheck();
+        }
+
+        private void EnsureClientsTabCreated()
+        {
+            if (clientsTabCreated || clientsContainer == null)
+            {
+                return;
+            }
+
+            clientsTabCreated = true;
 
             // Load and initialize Connection section
             var connectionTree = AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(
-                $"{basePath}/Editor/Windows/Components/Connection/McpConnectionSection.uxml"
+                $"{packageBasePath}/Editor/Windows/Components/Connection/McpConnectionSection.uxml"
             );
             if (connectionTree != null)
             {
@@ -273,11 +342,18 @@ namespace MCPForUnity.Editor.Windows
                     clientConfigSection?.UpdateManualConfiguration();
                 connectionSection.OnTransportChanged += () =>
                     clientConfigSection?.RefreshSelectedClient(forceImmediate: true);
+                connectionSection.SetHealthStatusUpdateCallback((isHealthy, statusText) =>
+                {
+                    hasCachedHealthStatus = true;
+                    cachedHealthIsHealthy = isHealthy;
+                    cachedHealthStatusText = statusText;
+                    advancedSection?.UpdateHealthStatus(isHealthy, statusText);
+                });
             }
 
             // Load and initialize Client Configuration section
             var clientConfigTree = AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(
-                $"{basePath}/Editor/Windows/Components/ClientConfig/McpClientConfigSection.uxml"
+                $"{packageBasePath}/Editor/Windows/Components/ClientConfig/McpClientConfigSection.uxml"
             );
             if (clientConfigTree != null)
             {
@@ -296,12 +372,33 @@ namespace MCPForUnity.Editor.Windows
                     connectionSection?.UpdateVersionMismatchWarning(clientName, mismatchMessage);
             }
 
-            // Build Dependencies section (replaces old Roslyn + Validation in Deps tab)
+            ApplySectionLastClass(clientsContainer);
+        }
+
+        private void EnsureDepsTabCreated()
+        {
+            if (depsTabCreated || depsContainer == null)
+            {
+                return;
+            }
+
+            depsTabCreated = true;
             BuildDependenciesSection(depsContainer);
+            ApplySectionLastClass(depsContainer);
+        }
+
+        private void EnsureAdvancedTabCreated()
+        {
+            if (advancedTabCreated || advancedContainer == null)
+            {
+                return;
+            }
+
+            advancedTabCreated = true;
 
             // Load and initialize Advanced section
             var advancedTree = AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(
-                $"{basePath}/Editor/Windows/Components/Advanced/McpAdvancedSection.uxml"
+                $"{packageBasePath}/Editor/Windows/Components/Advanced/McpAdvancedSection.uxml"
             );
             if (advancedTree != null)
             {
@@ -319,22 +416,25 @@ namespace MCPForUnity.Editor.Windows
                 };
                 advancedSection.OnTestConnectionRequested += async () =>
                 {
+                    EnsureClientsTabCreated();
                     if (connectionSection != null)
                         await connectionSection.VerifyBridgeConnectionAsync();
                 };
                 advancedSection.OnPackageDeployed += () =>
                 {
                     UpdateVersionLabel();
-                    QueueUpdateCheck();
+                    McpServerStatusService.CheckForUpdatesAsync(forceRefresh: true);
                 };
-                // Wire up health status updates from Connection to Advanced
-                connectionSection?.SetHealthStatusUpdateCallback((isHealthy, statusText) =>
-                    advancedSection?.UpdateHealthStatus(isHealthy, statusText));
+
+                if (hasCachedHealthStatus)
+                {
+                    advancedSection.UpdateHealthStatus(cachedHealthIsHealthy, cachedHealthStatusText);
+                }
             }
 
             // Load Validation section into Advanced tab
             var validationTree = AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(
-                $"{basePath}/Editor/Windows/Components/Validation/McpValidationSection.uxml"
+                $"{packageBasePath}/Editor/Windows/Components/Validation/McpValidationSection.uxml"
             );
             if (validationTree != null)
             {
@@ -343,70 +443,82 @@ namespace MCPForUnity.Editor.Windows
                 new McpValidationSection(validationRoot);
             }
 
-            // Load and initialize Tools section
+            ApplySectionLastClass(advancedContainer);
+        }
+
+        private void EnsureToolsTabCreated()
+        {
+            if (toolsTabCreated || toolsContainer == null)
+            {
+                return;
+            }
+
+            toolsTabCreated = true;
+
             var toolsTree = AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(
-                $"{basePath}/Editor/Windows/Components/Tools/McpToolsSection.uxml"
+                $"{packageBasePath}/Editor/Windows/Components/Tools/McpToolsSection.uxml"
             );
             if (toolsTree != null)
             {
                 var toolsRoot = toolsTree.Instantiate();
                 toolsContainer.Add(toolsRoot);
                 toolsSection = new McpToolsSection(toolsRoot);
-
-                if (toolsTabToggle != null && toolsTabToggle.value)
-                {
-                    EnsureToolsLoaded();
-                }
+                ApplySectionLastClass(toolsContainer);
             }
             else
             {
                 McpLog.Warn("Failed to load tools section UXML. Tool configuration will be unavailable.");
             }
+        }
 
-            // Load and initialize Resources section
+        private void EnsureResourcesTabCreated()
+        {
+            if (resourcesTabCreated || resourcesContainer == null)
+            {
+                return;
+            }
+
+            resourcesTabCreated = true;
+
             var resourcesTree = AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(
-                $"{basePath}/Editor/Windows/Components/Resources/McpResourcesSection.uxml"
+                $"{packageBasePath}/Editor/Windows/Components/Resources/McpResourcesSection.uxml"
             );
             if (resourcesTree != null)
             {
                 var resourcesRoot = resourcesTree.Instantiate();
                 resourcesContainer.Add(resourcesRoot);
                 resourcesSection = new McpResourcesSection(resourcesRoot);
-
-                if (resourcesTabToggle != null && resourcesTabToggle.value)
-                {
-                    EnsureResourcesLoaded();
-                }
+                ApplySectionLastClass(resourcesContainer);
             }
             else
             {
                 McpLog.Warn("Failed to load resources section UXML. Resource configuration will be unavailable.");
             }
+        }
 
-            // Load and initialize Asset Generation section
+        private void EnsureAssetGenTabCreated()
+        {
+            if (assetGenTabCreated || assetGenContainer == null)
+            {
+                return;
+            }
+
+            assetGenTabCreated = true;
+
             var assetGenTree = AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(
-                $"{basePath}/Editor/Windows/Components/AssetGen/McpAssetGenSection.uxml"
+                $"{packageBasePath}/Editor/Windows/Components/AssetGen/McpAssetGenSection.uxml"
             );
             if (assetGenTree != null)
             {
                 var assetGenRoot = assetGenTree.Instantiate();
                 assetGenContainer.Add(assetGenRoot);
                 assetGenSection = new McpAssetGenSection(assetGenRoot);
+                ApplySectionLastClass(assetGenContainer);
             }
             else
             {
                 McpLog.Warn("Failed to load asset generation section UXML. Asset generation configuration will be unavailable.");
             }
-
-            // Apply .section-last class to last section in each stack
-            // (Unity UI Toolkit doesn't support :last-child pseudo-class)
-            ApplySectionLastClasses();
-
-            guiCreated = true;
-
-            // Initial updates
-            RefreshAllData();
-            QueueUpdateCheck();
         }
 
         private void UpdateVersionLabel()
@@ -425,7 +537,7 @@ namespace MCPForUnity.Editor.Windows
 
         private void QueueUpdateCheck()
         {
-            if (updateCheckQueued || updateCheckInFlight)
+            if (updateCheckQueued)
             {
                 return;
             }
@@ -438,7 +550,18 @@ namespace MCPForUnity.Editor.Windows
         {
             updateCheckQueued = false;
 
-            if (updateNotification == null || updateNotificationText == null)
+            if (this == null || updateNotification == null || updateNotificationText == null)
+            {
+                return;
+            }
+
+            ApplySharedUpdateState();
+            McpServerStatusService.CheckForUpdatesAsync(forceRefresh: false);
+        }
+
+        private void ApplySharedUpdateState()
+        {
+            if (this == null || updateNotification == null || updateNotificationText == null)
             {
                 return;
             }
@@ -450,57 +573,37 @@ namespace MCPForUnity.Editor.Windows
                 return;
             }
 
-            // Main thread: resolve service + read EditorPrefs cache (both require main thread)
-            var updateService = MCPServiceLocator.Updates;
-            var cachedResult = updateService.TryGetCachedResult(currentVersion);
-            if (cachedResult != null)
-            {
-                ApplyUpdateCheckResult(cachedResult, currentVersion);
-                return;
-            }
-
-            // Main thread: pre-compute installation info (uses main-thread-only Unity APIs)
-            bool isGitInstallation = updateService.IsGitInstallation();
-            string gitBranch = isGitInstallation ? updateService.GetGitUpdateBranch(currentVersion) : "main";
-
-            // Background thread: network I/O only (no EditorPrefs or Unity API access)
-            updateCheckInFlight = true;
-            Task.Run(() =>
-            {
-                try
-                {
-                    return updateService.FetchAndCompare(currentVersion, isGitInstallation, gitBranch);
-                }
-                catch (Exception ex)
-                {
-                    McpLog.Info($"Package update check skipped: {ex.Message}");
-                    return null;
-                }
-            }).ContinueWith(t =>
-            {
-                EditorApplication.delayCall += () =>
-                {
-                    updateCheckInFlight = false;
-
-                    // Main thread: cache the result in EditorPrefs
-                    var result = t.Status == TaskStatus.RanToCompletion ? t.Result : null;
-                    if (result != null && result.CheckSucceeded && !string.IsNullOrEmpty(result.LatestVersion))
-                    {
-                        updateService.CacheFetchResult(currentVersion, result.LatestVersion);
-                    }
-
-                    if (this == null || updateNotification == null || updateNotificationText == null)
-                    {
-                        return;
-                    }
-
-                    ApplyUpdateCheckResult(result, currentVersion);
-                };
-            }, TaskScheduler.Default);
+            ApplyUpdateCheckResult(McpServerStatusService.LatestUpdateResult, currentVersion);
         }
 
         private void ApplyUpdateCheckResult(UpdateCheckResult result, string currentVersion)
         {
+            var autoState = McpServerStatusService.CurrentAutoUpdateState;
+            string targetVersion = !string.IsNullOrEmpty(McpServerStatusService.AutoUpdateTargetVersion)
+                ? McpServerStatusService.AutoUpdateTargetVersion
+                : result?.LatestVersion;
+
+            if (autoState == AutoUpdateState.Updating)
+            {
+                string stage = McpToolbarStatusBarModel.FormatAutoUpdateStage(false, McpServerStatusService.CurrentAutoUpdateStage);
+                updateNotificationText.text = !string.IsNullOrEmpty(targetVersion)
+                    ? $"Updating to v{targetVersion}… ({stage})"
+                    : $"Updating… ({stage})";
+                updateNotificationText.tooltip = updateNotificationText.text;
+                updateNotification.AddToClassList("visible");
+                return;
+            }
+
+            if (autoState == AutoUpdateState.PendingRestart)
+            {
+                updateNotificationText.text = !string.IsNullOrEmpty(targetVersion)
+                    ? $"Updated to v{targetVersion} — Restart Unity to apply"
+                    : "Update ready — Restart Unity to apply";
+                updateNotificationText.tooltip = "Click to restart Unity and apply the update";
+                updateNotification.AddToClassList("visible");
+                return;
+            }
+
             if (result != null && result.CheckSucceeded && result.UpdateAvailable && !string.IsNullOrEmpty(result.LatestVersion))
             {
                 updateNotificationText.text = $"Update available: v{result.LatestVersion}  (current: v{currentVersion})";
@@ -515,12 +618,8 @@ namespace MCPForUnity.Editor.Windows
 
         private void EnsureToolsLoaded()
         {
-            if (toolsLoaded)
-            {
-                return;
-            }
-
-            if (toolsSection == null)
+            EnsureToolsTabCreated();
+            if (toolsLoaded || toolsSection == null)
             {
                 return;
             }
@@ -531,12 +630,8 @@ namespace MCPForUnity.Editor.Windows
 
         private void EnsureResourcesLoaded()
         {
-            if (resourcesLoaded)
-            {
-                return;
-            }
-
-            if (resourcesSection == null)
+            EnsureResourcesTabCreated();
+            if (resourcesLoaded || resourcesSection == null)
             {
                 return;
             }
@@ -546,46 +641,81 @@ namespace MCPForUnity.Editor.Windows
         }
 
         /// <summary>
-        /// Applies the .section-last class to the last .section element in each .section-stack container.
+        /// Applies the .section-last class to the last .section element in a .section-stack container.
         /// This is a workaround for Unity UI Toolkit not supporting the :last-child pseudo-class.
         /// </summary>
-        private void ApplySectionLastClasses()
+        private static void ApplySectionLastClass(VisualElement stack)
         {
-            var sectionStacks = rootVisualElement.Query<VisualElement>(className: "section-stack").ToList();
-            foreach (var stack in sectionStacks)
+            if (stack == null)
             {
-                var sections = stack.Children().Where(c => c.ClassListContains("section")).ToList();
-                if (sections.Count > 0)
+                return;
+            }
+
+            var sections = stack.Children().Where(c => c.ClassListContains("section")).ToList();
+            if (sections.Count > 0)
+            {
+                foreach (var section in sections)
                 {
-                    // Remove class from all sections first (in case of refresh)
-                    foreach (var section in sections)
-                    {
-                        section.RemoveFromClassList("section-last");
-                    }
-                    // Add class to the last section
-                    sections[sections.Count - 1].AddToClassList("section-last");
+                    section.RemoveFromClassList("section-last");
                 }
+                sections[sections.Count - 1].AddToClassList("section-last");
             }
         }
 
         // Throttle OnEditorUpdate to avoid per-frame overhead (GitHub issue #577).
-        // Connection status polling every frame caused expensive network checks 60+ times/sec.
         private double _lastEditorUpdateTime;
         private const double EditorUpdateIntervalSeconds = 2.0;
+        private const double BusyEditorUpdateIntervalSeconds = 0.5;
 
         private void OnEnable()
         {
             EditorApplication.update += OnEditorUpdate;
+            McpServerStatusService.OnStateChanged += OnSharedServerStateChanged;
+            McpServerStatusService.OnUpdateStateChanged += OnSharedUpdateStateChanged;
             OpenWindows.Add(this);
         }
 
         private void OnDisable()
         {
             EditorApplication.update -= OnEditorUpdate;
+            McpServerStatusService.OnStateChanged -= OnSharedServerStateChanged;
+            McpServerStatusService.OnUpdateStateChanged -= OnSharedUpdateStateChanged;
             OpenWindows.Remove(this);
             guiCreated = false;
+            clientsTabCreated = false;
+            depsTabCreated = false;
+            advancedTabCreated = false;
+            toolsTabCreated = false;
+            resourcesTabCreated = false;
+            assetGenTabCreated = false;
             toolsLoaded = false;
             resourcesLoaded = false;
+            connectionSection = null;
+            clientConfigSection = null;
+            advancedSection = null;
+            toolsSection = null;
+            resourcesSection = null;
+            assetGenSection = null;
+        }
+
+        private void OnSharedServerStateChanged()
+        {
+            if (this == null || !guiCreated)
+            {
+                return;
+            }
+
+            connectionSection?.UpdateConnectionStatus();
+        }
+
+        private void OnSharedUpdateStateChanged()
+        {
+            if (this == null || !guiCreated)
+            {
+                return;
+            }
+
+            ApplySharedUpdateState();
         }
 
         private void OnFocus()
@@ -599,11 +729,11 @@ namespace MCPForUnity.Editor.Windows
 
         private void OnEditorUpdate()
         {
-            // Throttle to 2-second intervals instead of every frame.
-            // This prevents the expensive IsLocalHttpServerReachable() socket checks from running
-            // 60+ times per second, which caused main thread blocking and GC pressure.
             double now = EditorApplication.timeSinceStartup;
-            if (now - _lastEditorUpdateTime < EditorUpdateIntervalSeconds)
+            double interval = McpServerStatusService.IsOperationInProgress
+                ? BusyEditorUpdateIntervalSeconds
+                : EditorUpdateIntervalSeconds;
+            if (now - _lastEditorUpdateTime < interval)
             {
                 return;
             }
@@ -744,19 +874,32 @@ namespace MCPForUnity.Editor.Windows
                 assetGenPanel.style.display = DisplayStyle.None;
             }
 
-            // Show selected panel
+            // Show selected panel (lazily instantiate each tab on first view)
             switch (panel)
             {
                 case ActivePanel.Clients:
+                    bool clientsAlreadyCreated = clientsTabCreated;
+                    EnsureClientsTabCreated();
                     if (clientsPanel != null) clientsPanel.style.display = DisplayStyle.Flex;
-                    // Refresh client status when switching to Connect tab (e.g., after package/version changes).
-                    clientConfigSection?.RefreshSelectedClient(forceImmediate: true);
+                    // Refresh client status when switching back to Connect tab; initial creation already refreshed.
+                    if (clientsAlreadyCreated)
+                    {
+                        connectionSection?.UpdateConnectionStatus();
+                        clientConfigSection?.RefreshSelectedClient(forceImmediate: true);
+                    }
                     break;
                 case ActivePanel.Deps:
+                    EnsureDepsTabCreated();
                     if (depsPanel != null) depsPanel.style.display = DisplayStyle.Flex;
                     break;
                 case ActivePanel.Advanced:
+                    bool advancedAlreadyCreated = advancedTabCreated;
+                    EnsureAdvancedTabCreated();
                     if (advancedPanel != null) advancedPanel.style.display = DisplayStyle.Flex;
+                    if (advancedAlreadyCreated)
+                    {
+                        advancedSection?.UpdatePathOverrides();
+                    }
                     break;
                 case ActivePanel.Tools:
                     if (toolsPanel != null) toolsPanel.style.display = DisplayStyle.Flex;
@@ -767,8 +910,13 @@ namespace MCPForUnity.Editor.Windows
                     EnsureResourcesLoaded();
                     break;
                 case ActivePanel.AssetGen:
+                    bool assetGenAlreadyCreated = assetGenTabCreated;
+                    EnsureAssetGenTabCreated();
                     if (assetGenPanel != null) assetGenPanel.style.display = DisplayStyle.Flex;
-                    assetGenSection?.Refresh();
+                    if (assetGenAlreadyCreated)
+                    {
+                        assetGenSection?.Refresh();
+                    }
                     break;
             }
 

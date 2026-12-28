@@ -270,9 +270,16 @@ namespace MCPForUnity.Editor.Services
         /// without the port coming up. Without a launch handle (post-reload reconnect, or a
         /// server started externally) there is nothing to watch die, so poll to the hard cap.
         /// </summary>
-        internal static async Task WaitForServerAndConnectAsync(bool allowLaunch, int pollDelayMs = 500)
+        internal static async Task WaitForServerAndConnectAsync(bool allowLaunch, int pollDelayMs = 150)
         {
             var server = MCPServiceLocator.Server;
+            bool useConcreteAsync = server != null && server.GetType() == typeof(ServerManagementService);
+            var concreteServer = useConcreteAsync ? (ServerManagementService)server : null;
+            if (useConcreteAsync && McpServerStatusService.IsOperationInProgress)
+            {
+                return;
+            }
+
             string url = HttpEndpointUtility.GetLocalBaseUrl();
             // A quiet launch can refuse a busy port just as another editor's server exits.
             // Re-probe on the next tick before one retry. Never spawn twice or on reload.
@@ -280,63 +287,118 @@ namespace MCPForUnity.Editor.Services
             var hardCap = TimeSpan.FromMinutes(5);
             double startTime = EditorApplication.timeSinceStartup;
 
-            while (true)
+            bool trackingInStatusService = false;
+            bool finalReachable = false;
+            ServerErrorKind finalErrorKind = ServerErrorKind.None;
+            string finalErrorMessage = null;
+
+            if (useConcreteAsync)
             {
-                // Manual stop, transport change or URL change cancels any pending launch.
-                if (!SessionState.GetBool(ConnectPendingKey, false)) return;
-                if (HttpEndpointUtility.IsRemoteScope() || HttpEndpointUtility.GetLocalBaseUrl() != url) return;
-                if (!EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false)) return;
-                if (!EditorConfigurationCache.Instance.UseHttpTransport) return;
-                if (MCPServiceLocator.TransportManager.IsRunning(TransportMode.Http)) return;
+                McpServerStatusService.BeginExternalOperation(
+                    allowLaunch ? ServerOperationPhase.StartingServer : ServerOperationPhase.ConnectingSession);
+                trackingInStatusService = true;
+            }
 
-                if (server.IsLocalHttpServerReachable())
+            try
+            {
+                while (true)
                 {
-                    McpLog.Info($"Server ready on {url}");
-                    bool started = await MCPServiceLocator.Bridge.StartAsync();
-                    if (started)
+                    // Manual stop, transport change or URL change cancels any pending launch.
+                    if (!SessionState.GetBool(ConnectPendingKey, false)) return;
+                    if (HttpEndpointUtility.IsRemoteScope() || HttpEndpointUtility.GetLocalBaseUrl() != url) return;
+                    if (!EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false)) return;
+                    if (!EditorConfigurationCache.Instance.UseHttpTransport) return;
+                    if (MCPServiceLocator.TransportManager.IsRunning(TransportMode.Http))
                     {
-                        McpLog.Info("Session connected");
-                        MCPForUnityEditorWindow.RequestHealthVerification();
-                        return;
-                    }
-                }
-                else if (launchAttemptsLeft > 0)
-                {
-                    // A successful TCP probe is not a reservation. A shared server can exit
-                    // before the bridge connects, so launch only on a failed probe here.
-                    if (server.IsManagedServerLaunchProcessAlive() || server.StartLocalHttpServer(quiet: true))
-                    {
-                        launchAttemptsLeft = 0;
-                        startTime = EditorApplication.timeSinceStartup;
-                    }
-                    else if (--launchAttemptsLeft == 0)
-                    {
-                        McpLog.Warn("[HTTP Auto-Start] Failed to start local HTTP server");
-                        return;
-                    }
-                }
-
-                double elapsed = EditorApplication.timeSinceStartup - startTime;
-                bool launchProcessDied = server.HasManagedServerLaunchHandle
-                    && !server.IsManagedServerLaunchProcessAlive()
-                    && elapsed > 1.0;
-
-                if (launchProcessDied || elapsed > hardCap.TotalSeconds)
-                {
-                    // Last-resort connect attempt in case reachability detection missed a live server.
-                    if (await MCPServiceLocator.Bridge.StartAsync())
-                    {
-                        McpLog.Info("Session connected");
-                        MCPForUnityEditorWindow.RequestHealthVerification();
+                        finalReachable = true;
                         return;
                     }
 
-                    server.LogLocalHttpServerLaunchFailure();
-                    return;
-                }
+                    bool reachable = useConcreteAsync
+                        ? await concreteServer.IsLocalHttpServerReachableAsync()
+                        : server.IsLocalHttpServerReachable();
 
-                try { await Task.Delay(pollDelayMs); }
-                catch { return; }
+                    if (reachable)
+                    {
+                        finalReachable = true;
+                        if (trackingInStatusService)
+                        {
+                            McpServerStatusService.UpdateExternalPhase(ServerOperationPhase.ConnectingSession);
+                        }
+                        McpLog.Info($"Server ready on {url}");
+                        bool started = await MCPServiceLocator.Bridge.StartAsync();
+                        if (started)
+                        {
+                            McpLog.Info("Session connected");
+                            MCPForUnityEditorWindow.RequestHealthVerification();
+                            return;
+                        }
+                    }
+                    else if (launchAttemptsLeft > 0)
+                    {
+                        // A successful TCP probe is not a reservation. A shared server can exit
+                        // before the bridge connects, so launch only on a failed probe here.
+                        bool launched = server.IsManagedServerLaunchProcessAlive()
+                            || (useConcreteAsync
+                                ? await concreteServer.StartLocalHttpServerAsync(
+                                    quiet: true,
+                                    onRuntimePrepStage: McpServerStatusService.ReportExternalRuntimePrepStage,
+                                    onLaunchingProcess: () => McpServerStatusService.UpdateExternalPhase(ServerOperationPhase.StartingServer))
+                                : server.StartLocalHttpServer(quiet: true));
+                        if (launched)
+                        {
+                            launchAttemptsLeft = 0;
+                            startTime = EditorApplication.timeSinceStartup;
+                            if (trackingInStatusService)
+                            {
+                                McpServerStatusService.UpdateExternalPhase(ServerOperationPhase.WaitingForServer);
+                            }
+                        }
+                        else if (--launchAttemptsLeft == 0)
+                        {
+                            finalErrorKind = ServerErrorKind.StartFailed;
+                            finalErrorMessage = "Server failed to start";
+                            McpLog.Warn("[HTTP Auto-Start] Failed to start local HTTP server");
+                            return;
+                        }
+                    }
+
+                    double elapsed = EditorApplication.timeSinceStartup - startTime;
+                    bool launchProcessDied = server.HasManagedServerLaunchHandle
+                        && !server.IsManagedServerLaunchProcessAlive()
+                        && elapsed > 1.0;
+
+                    if (launchProcessDied || elapsed > hardCap.TotalSeconds)
+                    {
+                        // Last-resort connect attempt in case reachability detection missed a live server.
+                        if (trackingInStatusService)
+                        {
+                            McpServerStatusService.UpdateExternalPhase(ServerOperationPhase.ConnectingSession);
+                        }
+                        if (await MCPServiceLocator.Bridge.StartAsync())
+                        {
+                            finalReachable = true;
+                            McpLog.Info("Session connected");
+                            MCPForUnityEditorWindow.RequestHealthVerification();
+                            return;
+                        }
+
+                        finalErrorKind = ServerErrorKind.ServerNotReady;
+                        finalErrorMessage = "Server did not become ready";
+                        server.LogLocalHttpServerLaunchFailure();
+                        return;
+                    }
+
+                    try { await Task.Delay(pollDelayMs); }
+                    catch { return; }
+                }
+            }
+            finally
+            {
+                if (trackingInStatusService)
+                {
+                    McpServerStatusService.EndExternalOperation(finalReachable, finalErrorKind, finalErrorMessage);
+                }
             }
         }
 

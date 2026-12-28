@@ -61,6 +61,17 @@ namespace MCPForUnity.Editor.Services
             {
                 McpLog.Warn($"Shutdown cleanup: failed to stop local HTTP server: {ex.Message}");
             }
+
+            // Apply any staged VPM package update cleanly after stopping the server and
+            // while Unity is exiting (never triggers mid-session recompiles).
+            try
+            {
+                McpPackageAutoUpdater.TryApplyPendingUpdateOnQuit();
+            }
+            catch (Exception ex)
+            {
+                McpLog.Warn($"Shutdown cleanup: failed to apply pending update: {ex.Message}");
+            }
         }
     }
 }

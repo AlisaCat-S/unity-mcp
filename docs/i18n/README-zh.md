@@ -22,6 +22,30 @@
 
 ---
 
+## 本分支改进内容（`AlisaCat-S/unity-mcp`）
+
+本分支基于上游 [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-mcp) 进行定制与优化，主要改动包括：
+
+- **ALCOM / VCC（VPM）打包与自动发布**
+  - 提供 VPM 包 `com.alisacat.unity-mcp-vrc` 与 GitHub Pages 仓库列表：`https://alisacat-s.github.io/unity-mcp/index.json`（支持一键添加到 ALCOM / VCC）。
+  - 通过 GitHub Actions（`.github/workflows/vpm-publish.yml` 与 `scripts/build_vpm_release.py`）在推送到 `main` 时自动构建 Unity VPM `.zip` 与对应版本的 Python 服务端 `.whl`，自动创建 GitHub Release 并更新 VPM 索引页。
+- **本地服务启动加速**
+  - 新增按版本隔离的持久化 Python 运行环境（`LocalServerRuntime`），首次安装时预编译字节码（`--compile-bytecode`），后续启动直接运行 `mcp-for-unity`，跳过 `uvx` 解析与联网检查；版本升级时自动切换到新缓存目录。
+  - 优化 Python 服务端启动路径（`Server/src/main.py`、`Server/pyproject.toml`）：默认关闭 FastMCP 的阻塞式 PyPI 更新检查、ASCII 启动横幅与 Rich 日志开销，HTTP 模式下跳过旧版 TCP 端口扫描，移除未使用的 `fastapi` 依赖。
+  - 将 `uvx --offline` 缓存探测与路径查找改为非阻塞 + TTL 缓存（`AssetPathUtility`、`PathResolverService`），避免卡住 Unity 主线程。
+- **Unity 主工具栏状态栏（`McpToolbarStatusBar`）**
+  - 在 Unity 编辑器主工具栏右侧（Undo / Search / Layers / Layout 左侧）集成原生风格状态栏，自动适配中英文编辑器界面。
+  - 支持一键启动 / 停止 / 连接、实时展示启动阶段进度，并通过下拉菜单提供打开主窗口、重启服务、检查更新、打开日志等快捷操作。
+  - 启动完成后，鼠标悬停在状态栏上可查看**本次启动各阶段耗时明细**（环境准备、缓存检查、组件下载/安装、启动服务、等待就绪、建立连接）以及当前更新检查状态。
+- **VPM 更新检查与后台自动更新**
+  - 后台非阻塞检查 VPM 列表（`index.json`），检测到新版本时状态栏前半段以浅黄色高亮提示。
+  - 对于标准 VPM 安装（`Packages/com.alisacat.unity-mcp-vrc`），检测到新版本后自动在后台下载更新包、校验 SHA-256、暂存新版本并提前准备好对应版本的 Python 服务端运行环境；更新过程中状态栏显示 **“正在更新…”**，完成后显示 **“等待重启”**，并在菜单中提供 **“重启编辑器以生效”**。
+  - 在 Unity 退出或重启时原子替换包文件并同步更新 `Packages/vpm-manifest.json`，不打断当前编辑或运行状态。
+- **主窗口性能与非阻塞交互修复**
+  - `MCPForUnityEditorWindow` 标签页改为按需懒加载，折叠面板内的手动命令与配置片段改为展开时生成，本地服务连通性探测与 `uvx` 校验全面异步化，打开主窗口与日常操作不再阻塞主线程。
+
+---
+
 <details>
 <summary><strong>最近更新</strong></summary>
 
@@ -49,9 +73,10 @@
 
 **环境要求：** Unity **2021.3 LTS → 6.x** · Python **3.10+**（用 [`uv`](https://docs.astral.sh/uv/) 管理）。兼容**任意 MCP 客户端**——Claude Desktop 与 Claude Code、Cursor、VS Code、Windsurf、Cline、Gemini CLI 等等。
 
-1. **安装** —— 在 Unity 里打开 Package Manager，从 git URL 添加：
-   `https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#main` &nbsp;_（如需固定本次发布，可用 `#v10.0.0`；也可以用 `openupm add com.coplaydev.unity-mcp`）_
-2. **配置客户端** —— `Window → MCP for Unity → Configure All Detected Clients`，一键搞定所有检测到的客户端。
+1. **安装**
+   - **VPM（ALCOM / VCC，推荐用于 VRChat 项目）：** 添加仓库地址 `https://alisacat-s.github.io/unity-mcp/index.json`（或打开 [VPM 仓库页](https://alisacat-s.github.io/unity-mcp/)），安装 **MCP for Unity (VRC)**（`com.alisacat.unity-mcp-vrc`）。
+   - **Unity Package Manager（Git URL）：** `https://github.com/AlisaCat-S/unity-mcp.git?path=/MCPForUnity#main` &nbsp;_（上游版本：`https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#main`）_
+2. **配置客户端** —— `Window → MCP for Unity → Configure All Detected Clients`，一键搞定所有检测到的客户端；也可以直接在 Unity 顶部工具栏点击 **启动**。
 3. **发个提示试试** —— *"在原点放一个立方体，加个 Rigidbody。"* 立方体几秒就出现在场景里了。
 
 <details>

@@ -22,6 +22,30 @@
 
 ---
 
+## Fork Changes (`AlisaCat-S/unity-mcp`)
+
+This fork is based on [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-mcp) and focuses on VRChat / VPM (ALCOM & VCC) distribution, faster local server startup, and a non-blocking Unity Editor toolbar workflow:
+
+- **ALCOM / VCC (VPM) Packaging & Automated Releases**
+  - Distributed as VPM package `com.alisacat.unity-mcp-vrc` via GitHub Pages listing: `https://alisacat-s.github.io/unity-mcp/index.json`
+  - Automated GitHub Actions workflow (`.github/workflows/vpm-publish.yml` & `scripts/build_vpm_release.py`) builds both the Unity VPM `.zip` and a version-matched Python server `.whl` on push to `main`, publishes GitHub Releases, and updates the VPM listing automatically.
+- **Local Server Startup Acceleration**
+  - Persistent per-version Python runtime (`LocalServerRuntime`) installed once with precompiled bytecode (`--compile-bytecode`), so subsequent launches execute `mcp-for-unity` directly without `uvx` resolution or network checks; upgrading versions automatically switches to a fresh version-keyed runtime directory.
+  - Python server optimizations (`Server/src/main.py`, `Server/pyproject.toml`): disables FastMCP's blocking PyPI update check, ASCII banner, and Rich logging overhead by default; skips legacy stdio TCP port scanning when running in HTTP mode; removes the unused `fastapi` dependency.
+  - Non-blocking `uvx --offline` cache probe (`python -c "import sys"`) with TTL caching and cached `uvx` / Claude CLI path resolution (`PathResolverService`).
+- **Unity Main Toolbar Status Bar (`McpToolbarStatusBar`)**
+  - Native Unity Editor main toolbar control (positioned left of Undo History / Search / Layers / Layout) supporting both Chinese and English Unity Editor locales.
+  - Displays live server & session status, real-time startup stages, one-click Start / Stop / Connect, and a dropdown menu (Open MCP Window, Restart Server, Check for Updates, Open Server Log).
+  - Hover tooltip shows the **per-stage startup timing breakdown** (environment setup, cache check, download/install, server launch, readiness wait, session connect) after startup completes, along with current update check status.
+- **VPM Update Checks & Background Auto-Update**
+  - Non-blocking background update checks against the VPM listing (`index.json`) with a soft light-yellow highlight on the status bar when an update is available.
+  - For embedded VPM installations (`Packages/com.alisacat.unity-mcp-vrc`), automatically downloads the VPM package `.zip`, verifies its SHA-256 checksum, stages it safely, and pre-installs the matching Python server wheel into its new runtime cache directory while displaying `Updating…` (`正在更新…`) in the status bar.
+  - Once ready, switches the status bar to `Restart needed` (`等待重启`) with a `Restart Editor to Apply` menu action; applies the staged package atomically on Unity exit while keeping `Packages/vpm-manifest.json` in sync (never interrupts active editing or Play Mode).
+- **Non-Blocking Editor Window UX**
+  - Lazy tab creation in `MCPForUnityEditorWindow` (builds only the active tab on open), deferred manual command/configuration snippet generation when foldouts are collapsed, and asynchronous TCP reachability & `uvx` validation so the Unity main thread never stalls.
+
+---
+
 <!-- recent-updates:start -->
 <details>
 <summary><strong>Recent Updates</strong></summary>
@@ -51,9 +75,10 @@ Control the Unity Editor in natural language from any MCP client — create scen
 
 **Requirements:** Unity **2021.3 LTS → 6.x** · Python **3.10+** (via [`uv`](https://docs.astral.sh/uv/)). Works with **any MCP client** — Claude Desktop & Code, Cursor, VS Code, Windsurf, Cline, Gemini CLI, and more.
 
-1. **Install** — Unity → Package Manager → Add from git URL:
-   `https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#main` &nbsp;_(pin `#v10.0.0` for this release, or `openupm add com.coplaydev.unity-mcp`)_
-2. **Configure** — `Window → MCP for Unity → Configure All Detected Clients`.
+1. **Install**
+   - **VPM (ALCOM / VCC — Recommended for VRChat projects):** Add repository `https://alisacat-s.github.io/unity-mcp/index.json` (or open the [VPM listing page](https://alisacat-s.github.io/unity-mcp/)) and install **MCP for Unity (VRC)** (`com.alisacat.unity-mcp-vrc`).
+   - **Unity Package Manager (Git URL):** `https://github.com/AlisaCat-S/unity-mcp.git?path=/MCPForUnity#main` &nbsp;_(or upstream: `https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#main`)_
+2. **Configure** — `Window → MCP for Unity → Configure All Detected Clients`, or click **Start** directly on the Unity main toolbar status bar.
 3. **Prompt** — *"Create a cube at the origin and add a Rigidbody."* The cube appears in seconds.
 
 ---

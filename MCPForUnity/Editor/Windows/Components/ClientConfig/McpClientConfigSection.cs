@@ -53,6 +53,7 @@ namespace MCPForUnity.Editor.Windows.Components.ClientConfig
         private static readonly TimeSpan StatusRefreshInterval = TimeSpan.FromSeconds(45);
         private int selectedClientIndex = 0;
         private bool isSkillSyncInProgress;
+        private bool manualConfigDirty = true;
 
         // Events
         /// <summary>
@@ -105,10 +106,17 @@ namespace MCPForUnity.Editor.Windows.Components.ClientConfig
 
         private void InitializeUI()
         {
-            // Ensure manual config foldout starts collapsed
+            // Ensure manual config foldout starts collapsed and only builds its snippet when opened
             if (manualConfigFoldout != null)
             {
                 manualConfigFoldout.value = false;
+                manualConfigFoldout.RegisterValueChangedCallback(evt =>
+                {
+                    if (evt.newValue && manualConfigDirty)
+                    {
+                        PopulateManualConfiguration();
+                    }
+                });
             }
 
             // Default the per-client setup foldout to expanded. The Configure / Unregister
@@ -219,6 +227,17 @@ namespace MCPForUnity.Editor.Windows.Components.ClientConfig
 
         public void UpdateManualConfiguration()
         {
+            manualConfigDirty = true;
+            if (manualConfigFoldout != null && !manualConfigFoldout.value)
+            {
+                return;
+            }
+
+            PopulateManualConfiguration();
+        }
+
+        private void PopulateManualConfiguration()
+        {
             if (selectedClientIndex < 0 || selectedClientIndex >= configurators.Count)
                 return;
 
@@ -240,6 +259,8 @@ namespace MCPForUnity.Editor.Windows.Components.ClientConfig
             {
                 installationStepsLabel.text = "Configuration steps not available for this client.";
             }
+
+            manualConfigDirty = false;
         }
 
         private void UpdateClaudeCliPathVisibility()
@@ -608,9 +629,7 @@ namespace MCPForUnity.Editor.Windows.Components.ClientConfig
             if (selectedClientIndex >= 0 && selectedClientIndex < configurators.Count)
             {
                 var client = configurators[selectedClientIndex];
-                // Force immediate for non-Claude CLI, or when explicitly requested
-                bool shouldForceImmediate = forceImmediate || client is not ClaudeCliMcpConfigurator;
-                RefreshClientStatus(client, shouldForceImmediate);
+                RefreshClientStatus(client, forceImmediate);
                 UpdateManualConfiguration();
                 UpdateClaudeCliPathVisibility();
             }

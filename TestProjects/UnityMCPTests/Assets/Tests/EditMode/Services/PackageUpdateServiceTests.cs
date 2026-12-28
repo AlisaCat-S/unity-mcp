@@ -11,6 +11,8 @@ namespace MCPForUnityTests.Editor.Services
         private PackageUpdateService _service;
         private const string TestLastCheckDateKey = EditorPrefKeys.LastUpdateCheck;
         private const string TestCachedVersionKey = EditorPrefKeys.LatestKnownVersion;
+        private const string TestVpmLastCheckDateKey = EditorPrefKeys.LastUpdateCheck + ".vpm";
+        private const string TestVpmCachedVersionKey = EditorPrefKeys.LatestKnownVersion + ".vpm";
         private const string TestAssetStoreLastCheckDateKey = EditorPrefKeys.LastAssetStoreUpdateCheck;
         private const string TestAssetStoreCachedVersionKey = EditorPrefKeys.LatestKnownAssetStoreVersion;
 
@@ -47,6 +49,14 @@ namespace MCPForUnityTests.Editor.Services
             if (EditorPrefs.HasKey(TestAssetStoreCachedVersionKey))
             {
                 EditorPrefs.DeleteKey(TestAssetStoreCachedVersionKey);
+            }
+            if (EditorPrefs.HasKey(TestVpmLastCheckDateKey))
+            {
+                EditorPrefs.DeleteKey(TestVpmLastCheckDateKey);
+            }
+            if (EditorPrefs.HasKey(TestVpmCachedVersionKey))
+            {
+                EditorPrefs.DeleteKey(TestVpmCachedVersionKey);
             }
         }
 
@@ -324,6 +334,141 @@ namespace MCPForUnityTests.Editor.Services
             // Act & Assert - should not throw
             Assert.DoesNotThrow(() => _service.ClearCache(), "Should not throw when clearing non-existent cache");
         }
+
+        [Test]
+        public void TryParseLatestVersionFromVpmIndex_PicksHighestSemVer()
+        {
+            const string json = @"{
+                ""name"": ""MCP for Unity (VRC)"",
+                ""packages"": {
+                    ""com.alisacat.unity-mcp-vrc"": {
+                        ""versions"": {
+                            ""10.4.0"": {},
+                            ""10.4.10"": {},
+                            ""10.4.2"": {},
+                            ""10.4.10-beta.1"": {}
+                        }
+                    }
+                }
+            }";
+
+            bool ok = PackageUpdateService.TryParseLatestVersionFromVpmIndex(json, "com.alisacat.unity-mcp-vrc", out string latest);
+            Assert.IsTrue(ok);
+            Assert.AreEqual("10.4.10", latest);
+        }
+
+        [Test]
+        public void TryParseLatestVersionFromVpmIndex_SkipsPrereleases_WhenStableChannelRequested()
+        {
+            const string json = @"{
+                ""packages"": {
+                    ""com.alisacat.unity-mcp-vrc"": {
+                        ""versions"": {
+                            ""10.4.0"": {},
+                            ""10.4.2"": {},
+                            ""10.5.0-beta.1"": {}
+                        }
+                    }
+                }
+            }";
+
+            Assert.IsTrue(PackageUpdateService.TryParseLatestVersionFromVpmIndex(
+                json, "com.alisacat.unity-mcp-vrc", out string stableLatest, includePrereleases: false));
+            Assert.AreEqual("10.4.2", stableLatest);
+
+            Assert.IsTrue(PackageUpdateService.TryParseLatestVersionFromVpmIndex(
+                json, "com.alisacat.unity-mcp-vrc", out string anyLatest, includePrereleases: true));
+            Assert.AreEqual("10.5.0-beta.1", anyLatest);
+        }
+
+        [Test]
+        public void IsNewerVersion_SupportsSemVerBuildMetadataAndCompactPrerelease()
+        {
+            Assert.IsTrue(_service.IsNewerVersion("10.4.1+20261228", "10.4.0"));
+            Assert.IsTrue(_service.IsNewerVersion("10.4.1", "10.4.1-beta1"));
+            Assert.IsTrue(_service.IsNewerVersion("10.4.1-beta2", "10.4.1-beta1"));
+        }
+
+        [Test]
+        public void TryParseLatestVersionFromVpmIndex_ReturnsFalse_OnMissingPackageOrInvalidJson()
+        {
+            Assert.IsFalse(PackageUpdateService.TryParseLatestVersionFromVpmIndex("not-json", "com.alisacat.unity-mcp-vrc", out _));
+            Assert.IsFalse(PackageUpdateService.TryParseLatestVersionFromVpmIndex("{\"packages\":{}}", "com.alisacat.unity-mcp-vrc", out _));
+            Assert.IsFalse(PackageUpdateService.TryParseLatestVersionFromVpmIndex(string.Empty, "com.alisacat.unity-mcp-vrc", out _));
+        }
+
+        [Test]
+        public void CheckForUpdate_UsesVpmListingAndDedicatedCache_WhenVpmPackageDetected()
+        {
+            var mockService = new TestablePackageUpdateService
+            {
+                IsVpmInstallationResult = true,
+                VpmListingUrlResult = "https://alisacat-s.github.io/unity-mcp/index.json",
+                VpmPackageNameResult = "com.alisacat.unity-mcp-vrc",
+                VpmFetchResult = "10.4.2"
+            };
+
+            var first = mockService.CheckForUpdate("10.4.0");
+            Assert.IsTrue(first.CheckSucceeded);
+            Assert.IsTrue(first.UpdateAvailable);
+            Assert.AreEqual("10.4.2", first.LatestVersion);
+            Assert.IsTrue(mockService.VpmFetchCalled);
+            Assert.IsFalse(mockService.GitFetchCalled);
+
+            // Second call uses today's VPM cache without fetching again.
+            mockService.ResetVpmFetchFlag();
+            var second = mockService.CheckForUpdate("10.4.0");
+            Assert.IsTrue(second.CheckSucceeded);
+            Assert.IsTrue(second.UpdateAvailable);
+            Assert.AreEqual("10.4.2", second.LatestVersion);
+            Assert.IsFalse(mockService.VpmFetchCalled);
+
+            // ClearCache clears the VPM cache keys as well.
+            mockService.ClearCache();
+            Assert.IsFalse(EditorPrefs.HasKey(TestVpmLastCheckDateKey));
+            Assert.IsFalse(EditorPrefs.HasKey(TestVpmCachedVersionKey));
+        }
+
+        [Test]
+        public void TryParseLatestReleaseFromVpmIndex_ExtractsFullReleaseMetadata()
+        {
+            const string json = @"{
+                ""name"": ""MCP for Unity (VRC)"",
+                ""packages"": {
+                    ""com.alisacat.unity-mcp-vrc"": {
+                        ""versions"": {
+                            ""10.4.0"": {
+                                ""name"": ""com.alisacat.unity-mcp-vrc"",
+                                ""version"": ""10.4.0"",
+                                ""url"": ""https://example.com/pkg-10.4.0.zip"",
+                                ""zipSHA256"": ""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""
+                            },
+                            ""10.4.1"": {
+                                ""name"": ""com.alisacat.unity-mcp-vrc"",
+                                ""version"": ""10.4.1"",
+                                ""url"": ""https://github.com/AlisaCat-S/unity-mcp/releases/download/vpm-v10.4.1/com.alisacat.unity-mcp-vrc-10.4.1.zip"",
+                                ""zipSHA256"": ""bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"",
+                                ""mcpServerPackageSource"": ""https://github.com/AlisaCat-S/unity-mcp/releases/download/vpm-v10.4.1/mcpforunityserver-10.4.1-py3-none-any.whl"",
+                                ""changelogUrl"": ""https://github.com/AlisaCat-S/unity-mcp/releases/tag/vpm-v10.4.1"",
+                                ""vpmDependencies"": {}
+                            }
+                        }
+                    }
+                }
+            }";
+
+            bool ok = PackageUpdateService.TryParseLatestReleaseFromVpmIndex(
+                json, "com.alisacat.unity-mcp-vrc", out var release, includePrereleases: false);
+
+            Assert.IsTrue(ok);
+            Assert.IsNotNull(release);
+            Assert.AreEqual("com.alisacat.unity-mcp-vrc", release.PackageName);
+            Assert.AreEqual("10.4.1", release.Version);
+            Assert.AreEqual("https://github.com/AlisaCat-S/unity-mcp/releases/download/vpm-v10.4.1/com.alisacat.unity-mcp-vrc-10.4.1.zip", release.ZipUrl);
+            Assert.AreEqual("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", release.ZipSha256);
+            Assert.AreEqual("https://github.com/AlisaCat-S/unity-mcp/releases/download/vpm-v10.4.1/mcpforunityserver-10.4.1-py3-none-any.whl", release.ServerPackageSource);
+            Assert.AreEqual(0, release.VpmDependencies.Count);
+        }
     }
 
     /// <summary>
@@ -332,10 +477,31 @@ namespace MCPForUnityTests.Editor.Services
     internal class TestablePackageUpdateService : PackageUpdateService
     {
         public bool IsGitInstallationResult { get; set; } = true;
+        public bool IsVpmInstallationResult { get; set; } = false;
+        public string VpmListingUrlResult { get; set; }
+        public string VpmPackageNameResult { get; set; }
         public string GitFetchResult { get; set; }
         public string AssetStoreFetchResult { get; set; }
+        public string VpmFetchResult { get; set; }
         public bool GitFetchCalled { get; private set; }
         public bool AssetStoreFetchCalled { get; private set; }
+        public bool VpmFetchCalled { get; private set; }
+
+        public void ResetVpmFetchFlag() => VpmFetchCalled = false;
+
+        public override bool TryGetVpmUpdateInfo(out string listingUrl, out string packageName)
+        {
+            if (IsVpmInstallationResult)
+            {
+                listingUrl = VpmListingUrlResult;
+                packageName = VpmPackageNameResult;
+                return true;
+            }
+
+            listingUrl = null;
+            packageName = null;
+            return false;
+        }
 
         public override bool IsGitInstallation()
         {
@@ -352,6 +518,12 @@ namespace MCPForUnityTests.Editor.Services
         {
             AssetStoreFetchCalled = true;
             return AssetStoreFetchResult;
+        }
+
+        protected override string FetchLatestVersionFromVpmListing(string listingUrl, string packageName)
+        {
+            VpmFetchCalled = true;
+            return VpmFetchResult;
         }
     }
 }
