@@ -587,8 +587,8 @@ namespace MCPForUnity.Editor.Windows
             {
                 string stage = McpToolbarStatusBarModel.FormatAutoUpdateStage(false, McpServerStatusService.CurrentAutoUpdateStage);
                 updateNotificationText.text = !string.IsNullOrEmpty(targetVersion)
-                    ? $"Updating to v{targetVersion}… ({stage})"
-                    : $"Updating… ({stage})";
+                    ? $"Updating to v{targetVersion} — {stage}…"
+                    : $"Updating — {stage}…";
                 updateNotificationText.tooltip = updateNotificationText.text;
                 updateNotification.AddToClassList("visible");
                 return;

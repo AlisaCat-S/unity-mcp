@@ -469,6 +469,14 @@ namespace MCPForUnityTests.Editor.Services
             Assert.AreEqual("https://github.com/AlisaCat-S/unity-mcp/releases/download/vpm-v10.4.1/mcpforunityserver-10.4.1-py3-none-any.whl", release.ServerPackageSource);
             Assert.AreEqual(0, release.VpmDependencies.Count);
         }
+
+        [Test]
+        public void CreateWebClient_UsesUtf8Encoding()
+        {
+            var probe = new TestablePackageUpdateService();
+            using var client = probe.CreateWebClientForTest();
+            Assert.AreEqual(System.Text.Encoding.UTF8, client.Encoding);
+        }
     }
 
     /// <summary>
@@ -476,6 +484,7 @@ namespace MCPForUnityTests.Editor.Services
     /// </summary>
     internal class TestablePackageUpdateService : PackageUpdateService
     {
+        public System.Net.WebClient CreateWebClientForTest() => CreateWebClient();
         public bool IsGitInstallationResult { get; set; } = true;
         public bool IsVpmInstallationResult { get; set; } = false;
         public string VpmListingUrlResult { get; set; }

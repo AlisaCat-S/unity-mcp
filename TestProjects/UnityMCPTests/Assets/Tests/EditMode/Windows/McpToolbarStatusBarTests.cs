@@ -504,7 +504,8 @@ namespace MCPForUnityTests.Editor.Windows
             Assert.IsTrue(zhModel.ShowUpdateHighlight);
             Assert.IsFalse(zhModel.ShowUpdateBadge);
             StringAssert.Contains("10.4.1", zhModel.StatusTooltip);
-            StringAssert.Contains("下载更新包", zhModel.StatusTooltip);
+            StringAssert.Contains("（下载更新包）", zhModel.StatusTooltip);
+            StringAssert.DoesNotContain("…）", zhModel.StatusTooltip);
 
             var enModel = McpToolbarStatusBarModel.BuildDisplayModel(
                 zh: false,
@@ -523,7 +524,8 @@ namespace MCPForUnityTests.Editor.Windows
                 autoUpdateTargetVersion: "10.4.1");
 
             Assert.AreEqual("MCP · Updating…", enModel.StatusText);
-            StringAssert.Contains("Preparing updated server", enModel.StatusTooltip);
+            StringAssert.Contains("(Preparing updated server)", enModel.StatusTooltip);
+            StringAssert.DoesNotContain("…)", enModel.StatusTooltip);
 
             // Active server startup still takes visual priority over background auto-update.
             var busyPriority = McpToolbarStatusBarModel.BuildDisplayModel(
@@ -579,6 +581,7 @@ namespace MCPForUnityTests.Editor.Windows
             Assert.IsFalse(zhModel.ShowUpdateBadge);
             StringAssert.Contains("本次启动耗时：950ms", zhModel.StatusTooltip);
             StringAssert.Contains("已更新至 v10.4.1，等待重启生效", zhModel.StatusTooltip);
+            StringAssert.Contains("重启编辑器以生效", zhModel.StatusTooltip);
 
             var enModel = McpToolbarStatusBarModel.BuildDisplayModel(
                 zh: false,
@@ -597,6 +600,7 @@ namespace MCPForUnityTests.Editor.Windows
 
             Assert.AreEqual("MCP · Restart needed", enModel.StatusText);
             StringAssert.Contains("waiting for restart", enModel.StatusTooltip);
+            StringAssert.Contains("Restart Editor to Apply", enModel.StatusTooltip);
         }
 
         [Test]
@@ -660,6 +664,78 @@ namespace MCPForUnityTests.Editor.Windows
             var connectOnly = recorder.Complete(succeeded: true);
             Assert.AreEqual(1, connectOnly.Stages.Count);
             Assert.AreEqual(ServerOperationPhase.ConnectingSession, connectOnly.Stages[0].Phase);
+
+            // BeginDeferred skips pre-flight probing time and records exact fast-path stages only.
+            recorder.BeginDeferred();
+            System.Threading.Thread.Sleep(25); // Simulated pre-flight reachability check (must not enter StartingServer)
+            recorder.TransitionTo(ServerOperationPhase.CheckingCache);
+            System.Threading.Thread.Sleep(5);
+            recorder.TransitionTo(ServerOperationPhase.StartingServer);
+            System.Threading.Thread.Sleep(10);
+            recorder.TransitionTo(ServerOperationPhase.WaitingForServer);
+            System.Threading.Thread.Sleep(15);
+            recorder.TransitionTo(ServerOperationPhase.ConnectingSession);
+            System.Threading.Thread.Sleep(10);
+            var deferredReport = recorder.Complete(succeeded: true);
+            Assert.IsNotNull(deferredReport);
+            Assert.AreEqual(4, deferredReport.Stages.Count);
+            Assert.AreEqual(ServerOperationPhase.CheckingCache, deferredReport.Stages[0].Phase);
+            Assert.AreEqual(ServerOperationPhase.StartingServer, deferredReport.Stages[1].Phase);
+            Assert.AreEqual(ServerOperationPhase.WaitingForServer, deferredReport.Stages[2].Phase);
+            Assert.AreEqual(ServerOperationPhase.ConnectingSession, deferredReport.Stages[3].Phase);
+        }
+
+        [Test]
+        public void ParseUvxLaunchLogPhase_NeverRegressesWaitingForServerBackToStartingServer()
+        {
+            // During normal WaitingForServer, "Starting FastMCP" / "Uvicorn" must NOT regress to StartingServer.
+            Assert.IsNull(McpServerStatusService.ParseUvxLaunchLogPhase(
+                "Starting FastMCP with HTTP transport on 127.0.0.1:8080\nUvicorn running on http://127.0.0.1:8080",
+                ServerOperationPhase.WaitingForServer));
+
+            // During uvx fallback, Downloading -> Installing -> WaitingForServer progresses monotonically.
+            Assert.AreEqual(
+                ServerOperationPhase.DownloadingPackages,
+                McpServerStatusService.ParseUvxLaunchLogPhase("Downloading mcpforunityserver", ServerOperationPhase.WaitingForServer));
+
+            Assert.AreEqual(
+                ServerOperationPhase.InstallingPackages,
+                McpServerStatusService.ParseUvxLaunchLogPhase("Installing 12 packages", ServerOperationPhase.DownloadingPackages));
+
+            Assert.AreEqual(
+                ServerOperationPhase.WaitingForServer,
+                McpServerStatusService.ParseUvxLaunchLogPhase("Starting FastMCP with HTTP transport", ServerOperationPhase.InstallingPackages));
+
+            // Stale Downloading line must not regress InstallingPackages back to DownloadingPackages.
+            Assert.IsNull(McpServerStatusService.ParseUvxLaunchLogPhase(
+                "Downloading foo",
+                ServerOperationPhase.InstallingPackages));
+        }
+
+        [Test]
+        public void PostToMainThread_QueuesAndDrainsThreadSafely()
+        {
+            int counter = 0;
+            var threads = new System.Threading.Thread[4];
+            for (int i = 0; i < threads.Length; i++)
+            {
+                threads[i] = new System.Threading.Thread(() =>
+                {
+                    for (int j = 0; j < 25; j++)
+                    {
+                        McpServerStatusService.PostToMainThread(() => System.Threading.Interlocked.Increment(ref counter));
+                    }
+                });
+                threads[i].Start();
+            }
+
+            foreach (var t in threads)
+            {
+                t.Join();
+            }
+
+            McpServerStatusService.DrainMainThreadQueue();
+            Assert.AreEqual(100, counter);
         }
     }
 }

@@ -135,5 +135,32 @@ namespace MCPForUnityTests.Editor.Services.Server
             string resolved = LocalServerRuntime.ResolveExecutablePath("uv", binDir);
             Assert.AreEqual(expectedPath, resolved);
         }
+
+        [Test]
+        public void ReportInstallStage_OfflineMode_NeverReportsDownloading()
+        {
+            var stages = new System.Collections.Generic.List<LocalRuntimePrepStage>();
+            LocalServerRuntime.ReportInstallStage("Resolved 70 packages in 15ms", offline: true, stages.Add);
+            LocalServerRuntime.ReportInstallStage("Installed 70 packages in 1.2s", offline: true, stages.Add);
+            LocalServerRuntime.ReportInstallStage("Bytecode compiled 3685 files in 5.8s", offline: true, stages.Add);
+
+            CollectionAssert.DoesNotContain(stages, LocalRuntimePrepStage.DownloadingPackages);
+            CollectionAssert.Contains(stages, LocalRuntimePrepStage.InstallingPackages);
+        }
+
+        [Test]
+        public void ReportInstallStage_OnlineMode_ReportsDownloadingThenInstalling()
+        {
+            var stages = new System.Collections.Generic.List<LocalRuntimePrepStage>();
+            LocalServerRuntime.ReportInstallStage("Resolved 70 packages in 2.4s", offline: false, stages.Add);
+            LocalServerRuntime.ReportInstallStage("Downloading mcpforunityserver", offline: false, stages.Add);
+            LocalServerRuntime.ReportInstallStage("Prepared 1 package in 1.1s", offline: false, stages.Add);
+            LocalServerRuntime.ReportInstallStage("Bytecode compiled 3685 files in 5.0s", offline: false, stages.Add);
+
+            Assert.AreEqual(LocalRuntimePrepStage.DownloadingPackages, stages[0]);
+            Assert.AreEqual(LocalRuntimePrepStage.DownloadingPackages, stages[1]);
+            Assert.AreEqual(LocalRuntimePrepStage.InstallingPackages, stages[2]);
+            Assert.AreEqual(LocalRuntimePrepStage.InstallingPackages, stages[3]);
+        }
     }
 }

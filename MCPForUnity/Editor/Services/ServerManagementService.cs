@@ -29,6 +29,18 @@ namespace MCPForUnity.Editor.Services
         private System.Diagnostics.Process _lastLaunchedProcess;
 
         /// <summary>
+        /// True when the most recent headless launch executed a persistent local runtime binary
+        /// directly (no uvx resolution/download after Process.Start).
+        /// </summary>
+        internal bool LastLaunchUsedPersistentRuntime { get; private set; }
+
+        /// <summary>
+        /// Byte offset in the launch log file immediately before the server process started,
+        /// allowing launch-log monitors to ignore earlier runtime preparation output.
+        /// </summary>
+        internal long LastLaunchLogStartOffset { get; private set; }
+
+        /// <summary>
         /// Creates a new ServerManagementService with default dependencies.
         /// </summary>
         public ServerManagementService() : this(null, null, null, null, null) { }
@@ -255,9 +267,8 @@ namespace MCPForUnity.Editor.Services
 
             // If using the default command builder and a persistent runtime is already cached
             // for this exact pinned version, launch it directly to avoid uvx overhead.
-            string baseLaunchCommand = TryBuildCachedRuntimeCommand(baseUrlForPid, out string fastCmd)
-                ? fastCmd
-                : displayCommand;
+            bool usedPersistentRuntime = TryBuildCachedRuntimeCommand(baseUrlForPid, out string fastCmd);
+            string baseLaunchCommand = usedPersistentRuntime ? fastCmd : displayCommand;
 
             string launchCommand = baseLaunchCommand;
             if (!string.IsNullOrEmpty(pidFilePath))
@@ -281,6 +292,8 @@ namespace MCPForUnity.Editor.Services
                 try { EditorPrefs.SetBool(EditorPrefKeys.HttpServerLaunchConfirmed, true); } catch { }
             }
 
+            LastLaunchUsedPersistentRuntime = usedPersistentRuntime;
+            LastLaunchLogStartOffset = 0;
             string launchLog = portForPid > 0 ? GetLocalHttpServerLaunchLogPath(portForPid) : null;
             return LaunchHeadlessServerProcess(launchCommand, uriForPid, pidFilePath, instanceToken, launchLog, quiet, truncateLog: true);
         }
@@ -294,6 +307,7 @@ namespace MCPForUnity.Editor.Services
             bool quiet = false,
             Action<LocalRuntimePrepStage> onRuntimePrepStage = null,
             Action onLaunchingProcess = null,
+            bool skipInitialReachabilityCheck = false,
             CancellationToken cancellationToken = default)
         {
             // Main thread: capture settings, clean local build artifacts, and check confirmation dialog.
@@ -332,7 +346,8 @@ namespace MCPForUnity.Editor.Services
             }
 
             // Fast non-blocking port check off the main thread; only inspect PIDs if the port responds.
-            if (port > 0 && await IsLocalHttpServerReachableAsync(timeoutMs: 150))
+            // Callers that just verified reachability can skip the duplicate TCP probe.
+            if (!skipInitialReachabilityCheck && port > 0 && await IsLocalHttpServerReachableAsync(timeoutMs: 150))
             {
                 try
                 {
@@ -367,6 +382,7 @@ namespace MCPForUnity.Editor.Services
             string packageSource = AssetPathUtility.GetMcpServerPackageSource();
             string extraPathPrepend = GetPlatformSpecificPathPrepend();
             string baseLaunchCommand = null;
+            bool usedPersistentRuntime = false;
 
             bool allowPersistentRuntime = _commandBuilder.GetType() == typeof(ServerCommandBuilder)
                 && !forceRefresh
@@ -374,6 +390,7 @@ namespace MCPForUnity.Editor.Services
 
             if (allowPersistentRuntime)
             {
+                onRuntimePrepStage?.Invoke(LocalRuntimePrepStage.CheckingLocalCache);
                 if (!LocalServerRuntime.TryGetReadyExecutable(packageSource, out string runtimeExe))
                 {
                     string uvPath = BuildUvPathFromUvx(uvxFileName);
@@ -394,6 +411,7 @@ namespace MCPForUnity.Editor.Services
                 if (!string.IsNullOrEmpty(runtimeExe))
                 {
                     baseLaunchCommand = BuildDirectRuntimeCommand(runtimeExe, httpUrl);
+                    usedPersistentRuntime = true;
                 }
             }
 
@@ -402,6 +420,7 @@ namespace MCPForUnity.Editor.Services
                 // Fallback to uvx: resolve offline cache off the main thread so --offline is accurate.
                 if (!forceRefresh)
                 {
+                    onRuntimePrepStage?.Invoke(LocalRuntimePrepStage.CheckingLocalCache);
                     await AssetPathUtility.EnsureOfflineProbeAsync();
                     if (cancellationToken.IsCancellationRequested)
                     {
@@ -421,6 +440,9 @@ namespace MCPForUnity.Editor.Services
                 ? baseLaunchCommand
                 : $"{baseLaunchCommand} --pidfile {QuoteIfNeeded(pidFilePath)} --unity-instance-token {instanceToken}";
 
+            LastLaunchUsedPersistentRuntime = usedPersistentRuntime;
+            LastLaunchLogStartOffset = GetFileLengthSafe(launchLog);
+
             onLaunchingProcess?.Invoke();
 
             return LaunchHeadlessServerProcess(
@@ -431,6 +453,18 @@ namespace MCPForUnity.Editor.Services
                 launchLog,
                 quiet,
                 truncateLog: false);
+        }
+
+        private static long GetFileLengthSafe(string path)
+        {
+            try
+            {
+                return !string.IsNullOrEmpty(path) && File.Exists(path) ? new FileInfo(path).Length : 0;
+            }
+            catch
+            {
+                return 0;
+            }
         }
 
         private bool TryBuildCachedRuntimeCommand(string httpUrl, out string command)

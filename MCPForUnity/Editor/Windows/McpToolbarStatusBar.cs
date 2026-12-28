@@ -132,12 +132,12 @@ namespace MCPForUnity.Editor.Windows
         {
             return stage switch
             {
-                AutoUpdateStage.FetchingMetadata => zh ? "获取更新信息…" : "Fetching update info…",
-                AutoUpdateStage.DownloadingPackage => zh ? "下载更新包…" : "Downloading update…",
-                AutoUpdateStage.VerifyingPackage => zh ? "校验更新包…" : "Verifying update…",
-                AutoUpdateStage.ExtractingPackage => zh ? "解压更新包…" : "Extracting update…",
-                AutoUpdateStage.PreparingServerRuntime => zh ? "准备新版服务…" : "Preparing updated server…",
-                _ => zh ? "准备更新…" : "Preparing update…"
+                AutoUpdateStage.FetchingMetadata => zh ? "获取更新信息" : "Fetching update info",
+                AutoUpdateStage.DownloadingPackage => zh ? "下载更新包" : "Downloading update",
+                AutoUpdateStage.VerifyingPackage => zh ? "校验更新包" : "Verifying update",
+                AutoUpdateStage.ExtractingPackage => zh ? "解压更新包" : "Extracting update",
+                AutoUpdateStage.PreparingServerRuntime => zh ? "准备新版服务" : "Preparing updated server",
+                _ => zh ? "准备更新" : "Preparing update"
             };
         }
 
@@ -160,8 +160,7 @@ namespace MCPForUnity.Editor.Windows
             bool lastUpdateCheckFailed = false,
             AutoUpdateState autoUpdateState = AutoUpdateState.Idle,
             AutoUpdateStage autoUpdateStage = AutoUpdateStage.None,
-            string autoUpdateTargetVersion = null,
-            string autoUpdateError = null)
+            string autoUpdateTargetVersion = null)
         {
             ToolbarVisualStateKind kind;
             string statusText;
@@ -424,8 +423,8 @@ namespace MCPForUnity.Editor.Windows
             if (autoUpdateState == AutoUpdateState.PendingRestart)
             {
                 tooltipLines.Append(zh
-                    ? "点击打开主窗口，或在右侧菜单中重启编辑器"
-                    : "Click to open window, or restart Editor from menu");
+                    ? "点击打开主窗口，或在右侧菜单点击“重启编辑器以生效”"
+                    : "Click to open window, or choose \"Restart Editor to Apply\" from the menu");
             }
             else
             {
@@ -509,6 +508,7 @@ namespace MCPForUnity.Editor.Windows
             McpServerStatusService.OnUpdateStateChanged += RefreshVisualsSafe;
             EditorApplication.delayCall += () =>
             {
+                McpServerStatusService.EnsureMainThreadDispatchInitialized();
                 TryAttachToToolbar();
                 McpServerStatusService.RequestReachabilityRefresh();
                 McpServerStatusService.EnsureInitialUpdateCheckScheduled();
@@ -1136,8 +1136,7 @@ namespace MCPForUnity.Editor.Windows
                 lastUpdateCheckFailed: McpServerStatusService.LastUpdateCheckFailed,
                 autoUpdateState: McpServerStatusService.CurrentAutoUpdateState,
                 autoUpdateStage: McpServerStatusService.CurrentAutoUpdateStage,
-                autoUpdateTargetVersion: McpServerStatusService.AutoUpdateTargetVersion,
-                autoUpdateError: McpServerStatusService.AutoUpdateError);
+                autoUpdateTargetVersion: McpServerStatusService.AutoUpdateTargetVersion);
 
             ApplyDisplayModel(model, zh);
         }

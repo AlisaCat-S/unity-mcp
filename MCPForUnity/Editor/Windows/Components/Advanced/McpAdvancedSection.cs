@@ -381,6 +381,7 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
 
         private void ValidateUvxOverrideAsync(IPathResolverService pathService, string overridePath)
         {
+            McpServerStatusService.EnsureMainThreadDispatchInitialized();
             int generation = ++uvxValidationGeneration;
             Task.Run(() =>
             {
@@ -397,7 +398,7 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
             }).ContinueWith(t =>
             {
                 bool valid = t.Status == TaskStatus.RanToCompletion && t.Result;
-                EditorApplication.delayCall += () =>
+                McpServerStatusService.PostToMainThread(() =>
                 {
                     if (generation != uvxValidationGeneration || uvxPathStatus == null || uvxPathOverride == null)
                     {
@@ -427,12 +428,13 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
                         uvxPathOverride.value = $"Invalid override path: {overridePath}, no uv found";
                         uvxPathStatus.AddToClassList("invalid");
                     }
-                };
+                });
             }, TaskScheduler.Default);
         }
 
         private void ValidateUvxStatusAsync(IPathResolverService pathService, string candidatePath)
         {
+            McpServerStatusService.EnsureMainThreadDispatchInitialized();
             int generation = ++uvxValidationGeneration;
             Task.Run(() =>
             {
@@ -448,7 +450,7 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
             }).ContinueWith(t =>
             {
                 bool valid = t.Status == TaskStatus.RanToCompletion && t.Result;
-                EditorApplication.delayCall += () =>
+                McpServerStatusService.PostToMainThread(() =>
                 {
                     if (generation != uvxValidationGeneration || uvxPathStatus == null)
                     {
@@ -459,7 +461,7 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
                     uvxPathStatus.RemoveFromClassList("invalid");
                     uvxPathStatus.RemoveFromClassList("warning");
                     uvxPathStatus.AddToClassList(valid ? "valid" : "invalid");
-                };
+                });
             }, TaskScheduler.Default);
         }
 

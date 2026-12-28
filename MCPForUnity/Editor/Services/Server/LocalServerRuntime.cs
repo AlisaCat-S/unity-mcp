@@ -222,17 +222,23 @@ namespace MCPForUnity.Editor.Services.Server
 
             var task = InFlightPrep.GetOrAdd(
                 key,
-                _ => Task.Run(() => PrepareRuntimeCore(
-                    uvPath,
-                    normalizedSource,
-                    extraPathPrepend,
-                    logFilePath,
-                    onStageChanged,
-                    cancellationToken)));
-
-            task.ContinueWith(
-                _ => InFlightPrep.TryRemove(key, out _),
-                TaskScheduler.Default);
+                k => Task.Run(() =>
+                {
+                    try
+                    {
+                        return PrepareRuntimeCore(
+                            uvPath,
+                            normalizedSource,
+                            extraPathPrepend,
+                            logFilePath,
+                            onStageChanged,
+                            cancellationToken);
+                    }
+                    finally
+                    {
+                        InFlightPrep.TryRemove(k, out _);
+                    }
+                }));
 
             return task;
         }
@@ -286,7 +292,7 @@ namespace MCPForUnity.Editor.Services.Server
                     offlineInstallArgs,
                     extraPathPrepend,
                     logFilePath,
-                    line => ReportInstallStage(line, onStageChanged),
+                    line => ReportInstallStage(line, offline: true, onStageChanged),
                     120000,
                     cancellationToken);
 
@@ -301,7 +307,7 @@ namespace MCPForUnity.Editor.Services.Server
                         onlineInstallArgs,
                         extraPathPrepend,
                         logFilePath,
-                        line => ReportInstallStage(line, onStageChanged),
+                        line => ReportInstallStage(line, offline: false, onStageChanged),
                         300000,
                         cancellationToken);
                 }
@@ -348,10 +354,26 @@ namespace MCPForUnity.Editor.Services.Server
             }
         }
 
-        private static void ReportInstallStage(string line, Action<LocalRuntimePrepStage> onStageChanged)
+        internal static void ReportInstallStage(string line, bool offline, Action<LocalRuntimePrepStage> onStageChanged)
         {
             if (onStageChanged == null || string.IsNullOrWhiteSpace(line))
             {
+                return;
+            }
+
+            if (offline)
+            {
+                // Offline installs never hit the network: once uv resolves packages from the
+                // local cache, it proceeds directly to installing and compiling bytecode.
+                if (line.IndexOf("Resolved", StringComparison.OrdinalIgnoreCase) >= 0
+                    || line.IndexOf("Installing", StringComparison.OrdinalIgnoreCase) >= 0
+                    || line.IndexOf("Prepared", StringComparison.OrdinalIgnoreCase) >= 0
+                    || line.IndexOf("Building", StringComparison.OrdinalIgnoreCase) >= 0
+                    || line.IndexOf("Installed", StringComparison.OrdinalIgnoreCase) >= 0
+                    || line.IndexOf("Bytecode", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    onStageChanged(LocalRuntimePrepStage.InstallingPackages);
+                }
                 return;
             }
 
@@ -363,7 +385,8 @@ namespace MCPForUnity.Editor.Services.Server
             else if (line.IndexOf("Installing", StringComparison.OrdinalIgnoreCase) >= 0
                      || line.IndexOf("Prepared", StringComparison.OrdinalIgnoreCase) >= 0
                      || line.IndexOf("Building", StringComparison.OrdinalIgnoreCase) >= 0
-                     || line.IndexOf("Installed", StringComparison.OrdinalIgnoreCase) >= 0)
+                     || line.IndexOf("Installed", StringComparison.OrdinalIgnoreCase) >= 0
+                     || line.IndexOf("Bytecode", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 onStageChanged(LocalRuntimePrepStage.InstallingPackages);
             }

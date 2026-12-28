@@ -96,12 +96,33 @@ namespace MCPForUnityTests.Editor.Services
         }
 
         [Test]
-        public void AreVpmDependenciesSatisfied_HandlesEmptyAndMissingDependencies()
+        public void AreVpmDependenciesSatisfied_HandlesEmptyMissingAndSemVerRanges()
         {
             Assert.IsTrue(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(_tempProjectRoot, null));
             Assert.IsTrue(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(_tempProjectRoot, new JObject()));
+            // Locked com.vrchat.avatars is 3.10.7 in SetUp
             Assert.IsTrue(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
                 _tempProjectRoot, new JObject { ["com.vrchat.avatars"] = ">=3.7.0" }));
+            Assert.IsTrue(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
+                _tempProjectRoot, new JObject { ["com.vrchat.avatars"] = ">=3.7.0 <4.0.0" }));
+            Assert.IsTrue(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
+                _tempProjectRoot, new JObject { ["com.vrchat.avatars"] = "^3.8.0" }));
+            Assert.IsTrue(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
+                _tempProjectRoot, new JObject { ["com.vrchat.avatars"] = "~3.10.0" }));
+            Assert.IsTrue(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
+                _tempProjectRoot, new JObject { ["com.vrchat.avatars"] = "3.10.7" }));
+
+            // Unsatisfied version ranges must fail even though the package key is present in locked.
+            Assert.IsFalse(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
+                _tempProjectRoot, new JObject { ["com.vrchat.avatars"] = ">=4.0.0" }));
+            Assert.IsFalse(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
+                _tempProjectRoot, new JObject { ["com.vrchat.avatars"] = "^4.0.0" }));
+            Assert.IsFalse(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
+                _tempProjectRoot, new JObject { ["com.vrchat.avatars"] = "~3.9.0" }));
+            Assert.IsFalse(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
+                _tempProjectRoot, new JObject { ["com.vrchat.avatars"] = ">=3.7.0 <3.10.0" }));
+
+            // Missing dependency key fails.
             Assert.IsFalse(McpPackageAutoUpdater.AreVpmDependenciesSatisfied(
                 _tempProjectRoot, new JObject { ["com.example.missing"] = "^1.0.0" }));
         }
@@ -322,6 +343,91 @@ namespace MCPForUnityTests.Editor.Services
             // Once Unity is already running 10.4.1, loading pending update returns null and cleans up.
             Assert.IsNull(McpPackageAutoUpdater.LoadPendingUpdate("10.4.1", _tempProjectRoot));
             Assert.IsFalse(Directory.Exists(McpPackageAutoUpdater.GetPendingUpdateRoot(_tempProjectRoot)));
+        }
+
+        [Test]
+        public void MirrorDirectoryContents_HandlesReadOnlyFilesAndDeletesRemovedEntries()
+        {
+            string sourceDir = Path.Combine(_tempProjectRoot, "mirror_src");
+            string targetDir = Path.Combine(_tempProjectRoot, "mirror_dst");
+            Directory.CreateDirectory(Path.Combine(sourceDir, "Editor"));
+            Directory.CreateDirectory(Path.Combine(targetDir, "Editor"));
+            Directory.CreateDirectory(Path.Combine(targetDir, "ObsoleteDir"));
+
+            string readOnlyOverwrite = Path.Combine(targetDir, "Editor", "Keep.cs");
+            string readOnlyDelete = Path.Combine(targetDir, "ObsoleteDir", "Old.cs");
+            File.WriteAllText(readOnlyOverwrite, "// old");
+            File.WriteAllText(readOnlyDelete, "// obsolete");
+            File.SetAttributes(readOnlyOverwrite, FileAttributes.ReadOnly);
+            File.SetAttributes(readOnlyDelete, FileAttributes.ReadOnly);
+
+            File.WriteAllText(Path.Combine(sourceDir, "Editor", "Keep.cs"), "// updated");
+            File.WriteAllText(Path.Combine(sourceDir, "Editor", "Added.cs"), "// added");
+
+            McpPackageAutoUpdater.MirrorDirectoryContents(sourceDir, targetDir);
+
+            Assert.AreEqual("// updated", File.ReadAllText(readOnlyOverwrite));
+            Assert.IsTrue(File.Exists(Path.Combine(targetDir, "Editor", "Added.cs")));
+            Assert.IsFalse(Directory.Exists(Path.Combine(targetDir, "ObsoleteDir")));
+        }
+
+        [Test]
+        public void DefaultDownloadFileAsync_FollowsHttpRedirectAndMatchesSha256()
+        {
+            string sourceZip = CreateTestPackageZip(TestPackageName, "10.4.2", new Dictionary<string, string>
+            {
+                ["Editor/RedirectedScript.cs"] = "// redirected download"
+            });
+            byte[] zipBytes = File.ReadAllBytes(sourceZip);
+            string expectedSha = ComputeSha256(sourceZip);
+
+            // Bind an ephemeral loopback port for HttpListener.
+            int port;
+            var tcp = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            try
+            {
+                tcp.Start();
+                port = ((System.Net.IPEndPoint)tcp.LocalEndpoint).Port;
+            }
+            finally
+            {
+                tcp.Stop();
+            }
+
+            string prefix = $"http://127.0.0.1:{port}/";
+            using var listener = new System.Net.HttpListener();
+            listener.Prefixes.Add(prefix);
+            listener.Start();
+
+            var serverTask = Task.Run(async () =>
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    var ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                    if (ctx.Request.RawUrl == "/release/pkg.zip")
+                    {
+                        ctx.Response.StatusCode = 302;
+                        ctx.Response.RedirectLocation = prefix + "cdn/pkg.zip";
+                        ctx.Response.Close();
+                    }
+                    else
+                    {
+                        ctx.Response.StatusCode = 200;
+                        ctx.Response.ContentType = "application/zip";
+                        ctx.Response.ContentLength64 = zipBytes.Length;
+                        await ctx.Response.OutputStream.WriteAsync(zipBytes, 0, zipBytes.Length).ConfigureAwait(false);
+                        ctx.Response.Close();
+                    }
+                }
+            });
+
+            string destFile = Path.Combine(_tempProjectRoot, "downloaded.zip");
+            McpPackageAutoUpdater.DefaultDownloadFileAsync(prefix + "release/pkg.zip", destFile, CancellationToken.None)
+                .GetAwaiter().GetResult();
+
+            Assert.IsTrue(serverTask.Wait(TimeSpan.FromSeconds(5)));
+            Assert.IsTrue(McpPackageAutoUpdater.VerifyFileSha256(destFile, expectedSha, out string actualSha));
+            Assert.AreEqual(expectedSha, actualSha);
         }
 
         private string CreateTestPackageZip(string packageName, string version, Dictionary<string, string> files)

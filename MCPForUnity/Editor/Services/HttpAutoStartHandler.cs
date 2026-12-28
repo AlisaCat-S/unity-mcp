@@ -289,13 +289,15 @@ namespace MCPForUnity.Editor.Services
 
             bool trackingInStatusService = false;
             bool finalReachable = false;
+            bool bridgeConnected = false;
             ServerErrorKind finalErrorKind = ServerErrorKind.None;
             string finalErrorMessage = null;
 
             if (useConcreteAsync)
             {
                 McpServerStatusService.BeginExternalOperation(
-                    allowLaunch ? ServerOperationPhase.StartingServer : ServerOperationPhase.ConnectingSession);
+                    allowLaunch ? ServerOperationPhase.StartingServer : ServerOperationPhase.ConnectingSession,
+                    deferTimingRecording: allowLaunch);
                 trackingInStatusService = true;
             }
 
@@ -311,6 +313,7 @@ namespace MCPForUnity.Editor.Services
                     if (MCPServiceLocator.TransportManager.IsRunning(TransportMode.Http))
                     {
                         finalReachable = true;
+                        bridgeConnected = true;
                         return;
                     }
 
@@ -329,6 +332,7 @@ namespace MCPForUnity.Editor.Services
                         bool started = await MCPServiceLocator.Bridge.StartAsync();
                         if (started)
                         {
+                            bridgeConnected = true;
                             McpLog.Info("Session connected");
                             MCPForUnityEditorWindow.RequestHealthVerification();
                             return;
@@ -343,7 +347,8 @@ namespace MCPForUnity.Editor.Services
                                 ? await concreteServer.StartLocalHttpServerAsync(
                                     quiet: true,
                                     onRuntimePrepStage: McpServerStatusService.ReportExternalRuntimePrepStage,
-                                    onLaunchingProcess: () => McpServerStatusService.UpdateExternalPhase(ServerOperationPhase.StartingServer))
+                                    onLaunchingProcess: () => McpServerStatusService.UpdateExternalPhase(ServerOperationPhase.StartingServer),
+                                    skipInitialReachabilityCheck: true)
                                 : server.StartLocalHttpServer(quiet: true));
                         if (launched)
                         {
@@ -378,6 +383,7 @@ namespace MCPForUnity.Editor.Services
                         if (await MCPServiceLocator.Bridge.StartAsync())
                         {
                             finalReachable = true;
+                            bridgeConnected = true;
                             McpLog.Info("Session connected");
                             MCPForUnityEditorWindow.RequestHealthVerification();
                             return;
@@ -397,7 +403,11 @@ namespace MCPForUnity.Editor.Services
             {
                 if (trackingInStatusService)
                 {
-                    McpServerStatusService.EndExternalOperation(finalReachable, finalErrorKind, finalErrorMessage);
+                    McpServerStatusService.EndExternalOperation(
+                        finalReachable,
+                        finalErrorKind,
+                        finalErrorMessage,
+                        startupSucceeded: bridgeConnected);
                 }
             }
         }

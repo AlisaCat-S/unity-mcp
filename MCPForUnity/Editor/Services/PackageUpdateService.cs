@@ -360,12 +360,19 @@ namespace MCPForUnity.Editor.Services
         /// <inheritdoc/>
         public bool IsNewerVersion(string version1, string version2)
         {
+            return TryCompareVersions(version1, version2, out int cmp) && cmp > 0;
+        }
+
+        internal static bool TryCompareVersions(string version1, string version2, out int comparison)
+        {
+            comparison = 0;
             if (!TryParseVersion(version1, out var left) || !TryParseVersion(version2, out var right))
             {
                 return false;
             }
 
-            return CompareVersions(left, right) > 0;
+            comparison = CompareVersions(left, right);
+            return true;
         }
 
         private static int CompareVersions(ParsedVersion left, ParsedVersion right)
@@ -778,6 +785,7 @@ namespace MCPForUnity.Editor.Services
             public TimeoutWebClient(int timeoutMs)
             {
                 _timeoutMs = timeoutMs;
+                Encoding = System.Text.Encoding.UTF8;
             }
 
             protected override WebRequest GetWebRequest(Uri address)

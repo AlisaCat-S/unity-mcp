@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -179,6 +180,22 @@ namespace MCPForUnity.Editor.Services
             }
         }
 
+        /// <summary>
+        /// Activates the recorder without assigning pre-flight probe time to any startup stage yet.
+        /// Timing begins cleanly on the first <see cref="TransitionTo"/> into a real startup stage.
+        /// </summary>
+        public void BeginDeferred()
+        {
+            lock (_lock)
+            {
+                _durations.Clear();
+                _stopwatch = Stopwatch.StartNew();
+                _stageStartSeconds = 0.0;
+                _activePhase = ServerOperationPhase.Idle;
+                _active = true;
+            }
+        }
+
         public void TransitionTo(ServerOperationPhase nextPhase)
         {
             lock (_lock)
@@ -319,6 +336,65 @@ namespace MCPForUnity.Editor.Services
         private static readonly StartupTimingRecorder _startupTimingRecorder = new StartupTimingRecorder();
         private static StartupTimingReport _lastStartupTiming;
         private static bool _startupTimingRestored;
+
+        private static readonly ConcurrentQueue<Action> _mainThreadQueue = new ConcurrentQueue<Action>();
+        private static SynchronizationContext _mainThreadSyncContext;
+        private static int _mainThreadDrainRegistered;
+
+        internal static void EnsureMainThreadDispatchInitialized()
+        {
+            var currentCtx = SynchronizationContext.Current;
+            if (currentCtx != null)
+            {
+                Volatile.Write(ref _mainThreadSyncContext, currentCtx);
+            }
+
+            if (Interlocked.CompareExchange(ref _mainThreadDrainRegistered, 1, 0) == 0)
+            {
+                EditorApplication.update += DrainMainThreadQueue;
+            }
+        }
+
+        /// <summary>
+        /// Safely marshals an action from any background thread onto the Unity main thread without
+        /// mutating <see cref="EditorApplication.delayCall"/> off the main thread.
+        /// </summary>
+        internal static void PostToMainThread(Action action)
+        {
+            if (action == null)
+            {
+                return;
+            }
+
+            _mainThreadQueue.Enqueue(action);
+            var ctx = Volatile.Read(ref _mainThreadSyncContext);
+            if (ctx != null)
+            {
+                try
+                {
+                    ctx.Post(_ => DrainMainThreadQueue(), null);
+                }
+                catch
+                {
+                    // EditorApplication.update will still drain _mainThreadQueue on the next tick.
+                }
+            }
+        }
+
+        internal static void DrainMainThreadQueue()
+        {
+            while (_mainThreadQueue.TryDequeue(out var action))
+            {
+                try
+                {
+                    action?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    McpLog.Debug($"Main thread dispatch callback error: {ex.Message}");
+                }
+            }
+        }
 
         private static UpdateCheckResult _latestUpdateResult;
         private static bool _isCheckingUpdates;
@@ -534,11 +610,16 @@ namespace MCPForUnity.Editor.Services
             _sessionWasRunning = isBridgeRunning;
         }
 
-        internal static void BeginExternalOperation(ServerOperationPhase phase)
+        internal static void BeginExternalOperation(ServerOperationPhase phase, bool deferTimingRecording = false)
         {
+            EnsureMainThreadDispatchInitialized();
             if (!IsOperationInProgress)
             {
-                if (StartupTimingRecorder.IsTrackableStartupPhase(phase))
+                if (deferTimingRecording)
+                {
+                    _startupTimingRecorder.BeginDeferred();
+                }
+                else if (StartupTimingRecorder.IsTrackableStartupPhase(phase))
                 {
                     _startupTimingRecorder.Begin(phase);
                 }
@@ -548,10 +629,17 @@ namespace MCPForUnity.Editor.Services
 
         internal static void UpdateExternalPhase(ServerOperationPhase phase)
         {
-            if (IsOperationInProgress && _currentPhase != phase)
+            if (IsOperationInProgress)
             {
-                SetPhase(phase);
+                // Even if UI display was already showing this phase (e.g. deferred timing start
+                // displayed StartingServer while probing), ensure timing transitions into it.
+                SetPhase(phase, recordTiming: true);
             }
+        }
+
+        internal static void DiscardExternalStage(ServerOperationPhase phase)
+        {
+            _startupTimingRecorder.DiscardStage(phase);
         }
 
         internal static void ReportExternalRuntimePrepStage(LocalRuntimePrepStage stage)
@@ -559,7 +647,11 @@ namespace MCPForUnity.Editor.Services
             HandleRuntimePrepStage(stage);
         }
 
-        internal static void EndExternalOperation(bool serverReachable, ServerErrorKind errorKind = ServerErrorKind.None, string errorMessage = null)
+        internal static void EndExternalOperation(
+            bool serverReachable,
+            ServerErrorKind errorKind = ServerErrorKind.None,
+            string errorMessage = null,
+            bool? startupSucceeded = null)
         {
             _hasReachabilitySample = true;
             _isLocalServerReachable = serverReachable;
@@ -567,12 +659,13 @@ namespace MCPForUnity.Editor.Services
             {
                 _consecutiveServerDownPolls = 0;
             }
+            bool recordSuccess = startupSucceeded ?? serverReachable;
             if (errorKind != ServerErrorKind.None)
             {
                 SetError(errorKind, errorMessage);
                 _startupTimingRecorder.Cancel();
             }
-            else if (serverReachable)
+            else if (recordSuccess)
             {
                 var report = _startupTimingRecorder.Complete(succeeded: true);
                 if (report != null)
@@ -594,6 +687,8 @@ namespace MCPForUnity.Editor.Services
         /// </summary>
         public static void RequestReachabilityRefresh(bool force = false)
         {
+            EnsureMainThreadDispatchInitialized();
+
             if (!IsHttpLocalMode())
             {
                 if (_isLocalServerReachable || _consecutiveServerDownPolls != 0)
@@ -630,7 +725,7 @@ namespace MCPForUnity.Editor.Services
             probeTask.ContinueWith(t =>
             {
                 bool reachable = t.Status == TaskStatus.RanToCompletion && t.Result;
-                EditorApplication.delayCall += () =>
+                PostToMainThread(() =>
                 {
                     _reachabilityProbeInFlight = false;
                     bool changed = !_hasReachabilitySample || _isLocalServerReachable != reachable;
@@ -662,7 +757,7 @@ namespace MCPForUnity.Editor.Services
                     {
                         NotifyStateChanged();
                     }
-                };
+                });
             }, TaskScheduler.Default);
         }
 
@@ -673,6 +768,8 @@ namespace MCPForUnity.Editor.Services
         /// </summary>
         public static async Task<bool> StartLocalServerAndConnectAsync(bool quiet = false, bool showDialogs = true)
         {
+            EnsureMainThreadDispatchInitialized();
+
             if (IsOperationInProgress)
             {
                 return false;
@@ -701,7 +798,9 @@ namespace MCPForUnity.Editor.Services
             HttpAutoStartHandler.CancelPendingReconnect();
             HttpBridgeReloadHandler.CancelPendingResume();
 
-            _startupTimingRecorder.Begin(ServerOperationPhase.StartingServer);
+            // Show "Starting…" immediately in the UI, but defer stage timing until the first real
+            // pipeline stage starts so pre-flight reachability probing does not inflate StartingServer.
+            _startupTimingRecorder.BeginDeferred();
             SetPhase(ServerOperationPhase.StartingServer, resetStartTime: true, clearError: true, recordTiming: false);
 
             bool succeeded = false;
@@ -722,7 +821,6 @@ namespace MCPForUnity.Editor.Services
                     _isLocalServerReachable = true;
                     _hasReachabilitySample = true;
                     _consecutiveServerDownPolls = 0;
-                    _startupTimingRecorder.DiscardStage(ServerOperationPhase.StartingServer);
                     SetPhase(ServerOperationPhase.ConnectingSession);
                     bool connectedExisting = await ConnectBridgeAndVerifyAsync(bridge);
                     if (!connectedExisting)
@@ -733,12 +831,20 @@ namespace MCPForUnity.Editor.Services
                     return connectedExisting;
                 }
 
-                bool launched = useConcreteAsync
-                    ? await concreteServer.StartLocalHttpServerAsync(
+                bool launched;
+                if (useConcreteAsync)
+                {
+                    launched = await concreteServer.StartLocalHttpServerAsync(
                         quiet: quiet,
                         onRuntimePrepStage: HandleRuntimePrepStage,
-                        onLaunchingProcess: () => SetPhase(ServerOperationPhase.StartingServer))
-                    : server.StartLocalHttpServer(quiet: quiet);
+                        onLaunchingProcess: () => SetPhase(ServerOperationPhase.StartingServer),
+                        skipInitialReachabilityCheck: true);
+                }
+                else
+                {
+                    SetPhase(ServerOperationPhase.StartingServer);
+                    launched = server.StartLocalHttpServer(quiet: quiet);
+                }
 
                 if (!launched)
                 {
@@ -747,8 +853,16 @@ namespace MCPForUnity.Editor.Services
                     return false;
                 }
 
+                bool usedPersistentRuntime = concreteServer != null && concreteServer.LastLaunchUsedPersistentRuntime;
+                long logStartOffset = concreteServer != null ? concreteServer.LastLaunchLogStartOffset : 0;
+
                 SetPhase(ServerOperationPhase.WaitingForServer);
-                succeeded = await WaitForServerAndConnectAsync(server, concreteServer, bridge);
+                succeeded = await WaitForServerAndConnectAsync(
+                    server,
+                    concreteServer,
+                    bridge,
+                    usedPersistentRuntime,
+                    logStartOffset);
                 return succeeded;
             }
             catch (Exception ex)
@@ -797,19 +911,21 @@ namespace MCPForUnity.Editor.Services
             _startupTimingRecorder.TransitionTo(mapped);
             int seq = Interlocked.Increment(ref _phaseSequence);
 
-            EditorApplication.delayCall += () =>
+            PostToMainThread(() =>
             {
                 if (IsOperationInProgress && Volatile.Read(ref _phaseSequence) == seq && _currentPhase != mapped)
                 {
                     SetPhase(mapped, recordTiming: false);
                 }
-            };
+            });
         }
 
         private static async Task<bool> WaitForServerAndConnectAsync(
             IServerManagementService server,
             ServerManagementService concreteServer,
-            IBridgeControlService bridge)
+            IBridgeControlService bridge,
+            bool usedPersistentRuntime,
+            long logStartOffset)
         {
             string url = HttpEndpointUtility.GetLocalBaseUrl();
             string launchLogPath = server.GetLocalHttpServerLaunchLogPath();
@@ -858,20 +974,20 @@ namespace MCPForUnity.Editor.Services
                     return false;
                 }
 
-                // Best-effort: inspect launch log periodically during uvx fallback to surface
-                // clean high-level download/install progress instead of looking stuck.
+                // Best-effort: only inspect launch log during uvx fallback (direct persistent runtime
+                // launches never download or install packages after Process.Start).
                 double now = EditorApplication.timeSinceStartup;
-                if (now - lastLogCheckTime >= 0.6 && !string.IsNullOrEmpty(launchLogPath))
+                if (!usedPersistentRuntime && now - lastLogCheckTime >= 0.6 && !string.IsNullOrEmpty(launchLogPath))
                 {
                     lastLogCheckTime = now;
-                    UpdatePhaseFromLaunchLog(launchLogPath);
+                    UpdatePhaseFromLaunchLog(launchLogPath, logStartOffset);
                 }
 
                 await Task.Delay(100);
             }
         }
 
-        private static void UpdatePhaseFromLaunchLog(string launchLogPath)
+        private static void UpdatePhaseFromLaunchLog(string launchLogPath, long startOffset)
         {
             try
             {
@@ -881,36 +997,77 @@ namespace MCPForUnity.Editor.Services
                 }
 
                 using var fs = new FileStream(launchLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                if (fs.Length == 0)
+                long effectiveOffset = Math.Max(0L, startOffset);
+                if (fs.Length <= effectiveOffset)
                 {
                     return;
                 }
 
-                long readLen = Math.Min(fs.Length, 4096);
-                fs.Seek(-readLen, SeekOrigin.End);
+                long readStart = Math.Max(effectiveOffset, fs.Length - 4096);
+                fs.Seek(readStart, SeekOrigin.Begin);
                 using var reader = new StreamReader(fs);
                 string tail = reader.ReadToEnd();
 
-                if (tail.IndexOf("Starting FastMCP", StringComparison.OrdinalIgnoreCase) >= 0
-                    || tail.IndexOf("Uvicorn", StringComparison.OrdinalIgnoreCase) >= 0)
+                var nextPhase = ParseUvxLaunchLogPhase(tail, _currentPhase);
+                if (nextPhase.HasValue && nextPhase.Value != _currentPhase)
                 {
-                    SetPhase(ServerOperationPhase.StartingServer);
-                }
-                else if (tail.IndexOf("Installing", StringComparison.OrdinalIgnoreCase) >= 0
-                         || tail.IndexOf("Prepared", StringComparison.OrdinalIgnoreCase) >= 0
-                         || tail.IndexOf("Building", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    SetPhase(ServerOperationPhase.InstallingPackages);
-                }
-                else if (tail.IndexOf("Downloading", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    SetPhase(ServerOperationPhase.DownloadingPackages);
+                    SetPhase(nextPhase.Value);
                 }
             }
             catch
             {
                 // Ignore transient log read errors while child process writes.
             }
+        }
+
+        /// <summary>
+        /// Parses uvx fallback output appended after process launch without ever regressing
+        /// WaitingForServer back to StartingServer once the Python server itself begins booting.
+        /// </summary>
+        internal static ServerOperationPhase? ParseUvxLaunchLogPhase(string tail, ServerOperationPhase currentPhase)
+        {
+            if (string.IsNullOrEmpty(tail))
+            {
+                return null;
+            }
+
+            if (tail.IndexOf("Starting FastMCP", StringComparison.OrdinalIgnoreCase) >= 0
+                || tail.IndexOf("Uvicorn", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                // Server process is now booting Python/Uvicorn; if uvx was previously downloading
+                // or installing, advance cleanly to WaitingForServer (never regress to StartingServer).
+                if (currentPhase == ServerOperationPhase.DownloadingPackages
+                    || currentPhase == ServerOperationPhase.InstallingPackages)
+                {
+                    return ServerOperationPhase.WaitingForServer;
+                }
+
+                return null;
+            }
+
+            if (tail.IndexOf("Installing", StringComparison.OrdinalIgnoreCase) >= 0
+                || tail.IndexOf("Prepared", StringComparison.OrdinalIgnoreCase) >= 0
+                || tail.IndexOf("Building", StringComparison.OrdinalIgnoreCase) >= 0
+                || tail.IndexOf("Installed", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (currentPhase == ServerOperationPhase.WaitingForServer
+                    || currentPhase == ServerOperationPhase.DownloadingPackages)
+                {
+                    return ServerOperationPhase.InstallingPackages;
+                }
+
+                return null;
+            }
+
+            if (tail.IndexOf("Downloading", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (currentPhase == ServerOperationPhase.WaitingForServer)
+                {
+                    return ServerOperationPhase.DownloadingPackages;
+                }
+            }
+
+            return null;
         }
 
         private static async Task<bool> ConnectBridgeAndVerifyAsync(IBridgeControlService bridge)
@@ -1268,6 +1425,8 @@ namespace MCPForUnity.Editor.Services
             bool isGit = !isVpm && updateService.IsGitInstallation();
             string gitBranch = isGit ? updateService.GetGitUpdateBranch(currentVersion) : "main";
 
+            EnsureMainThreadDispatchInitialized();
+
             _isCheckingUpdates = true;
             _lastCheckWasManual = forceRefresh;
             if (forceRefresh)
@@ -1291,14 +1450,27 @@ namespace MCPForUnity.Editor.Services
                 catch (Exception ex)
                 {
                     McpLog.Info($"Package update check skipped: {ex.Message}");
-                    return null;
+                    return new UpdateCheckResult
+                    {
+                        CheckSucceeded = false,
+                        UpdateAvailable = false,
+                        Message = ex.Message
+                    };
                 }
             }).ContinueWith(t =>
             {
-                EditorApplication.delayCall += () =>
+                var result = t.Status == TaskStatus.RanToCompletion
+                    ? t.Result
+                    : new UpdateCheckResult
+                    {
+                        CheckSucceeded = false,
+                        UpdateAvailable = false,
+                        Message = t.Exception?.GetBaseException()?.Message ?? "Update check failed."
+                    };
+
+                PostToMainThread(() =>
                 {
                     _isCheckingUpdates = false;
-                    var result = t.Status == TaskStatus.RanToCompletion ? t.Result : null;
 
                     if (result != null && result.CheckSucceeded && !string.IsNullOrEmpty(result.LatestVersion))
                     {
@@ -1344,7 +1516,7 @@ namespace MCPForUnity.Editor.Services
                     }
 
                     NotifyUpdateStateChanged();
-                };
+                });
             }, TaskScheduler.Default);
         }
 
@@ -1413,6 +1585,8 @@ namespace MCPForUnity.Editor.Services
             }
             catch { }
 
+            EnsureMainThreadDispatchInitialized();
+
             VpmPackageReleaseInfo initialRelease = result.VpmRelease;
             string targetVersion = result.LatestVersion;
 
@@ -1472,46 +1646,72 @@ namespace MCPForUnity.Editor.Services
                         Error = t.Exception?.GetBaseException()?.Message ?? "Update failed."
                     };
 
-                EditorApplication.delayCall += () =>
+                PostToMainThread(() =>
                 {
                     if (stageResult != null && stageResult.Success)
                     {
+                        string stagedVersion = stageResult.TargetVersion ?? targetVersion;
                         _autoUpdateState = AutoUpdateState.PendingRestart;
                         _autoUpdateStage = AutoUpdateStage.None;
-                        _autoUpdateTargetVersion = stageResult.TargetVersion ?? targetVersion;
+                        _autoUpdateTargetVersion = stagedVersion;
                         _autoUpdateError = null;
+
+                        if (!string.IsNullOrEmpty(stagedVersion)
+                            && !string.Equals(stagedVersion, targetVersion, StringComparison.Ordinal))
+                        {
+                            updateService.CacheFetchResult(currentVersion, stagedVersion);
+                            if (_latestUpdateResult != null)
+                            {
+                                _latestUpdateResult.LatestVersion = stagedVersion;
+                            }
+                        }
+
                         McpLog.Info($"MCP for Unity v{_autoUpdateTargetVersion} is ready. Restart Unity to apply the update.");
-                    }
-                    else if (stageResult != null && stageResult.SkippedUnsatisfiedDependencies)
-                    {
-                        _autoUpdateState = AutoUpdateState.Idle;
-                        _autoUpdateStage = AutoUpdateStage.None;
-                        _autoUpdateError = null;
-                        McpLog.Info($"Update v{targetVersion} requires additional dependencies; please update via package manager.");
                     }
                     else
                     {
-                        _autoUpdateState = AutoUpdateState.Failed;
-                        _autoUpdateStage = AutoUpdateStage.None;
-                        _autoUpdateError = stageResult?.Error ?? "Update failed.";
-                        McpLog.Warn($"Automatic update to v{targetVersion} failed: {_autoUpdateError}");
+                        // If an earlier update was already staged on disk, keep PendingRestart intact
+                        // so the user still sees "Restart needed" instead of hiding a ready update.
+                        var existingPending = McpPackageAutoUpdater.LoadPendingUpdate(currentVersion, projectRoot);
+                        if (existingPending != null)
+                        {
+                            _autoUpdateState = AutoUpdateState.PendingRestart;
+                            _autoUpdateStage = AutoUpdateStage.None;
+                            _autoUpdateTargetVersion = existingPending.TargetVersion;
+                            _autoUpdateError = null;
+                            McpLog.Info($"Keeping staged update v{existingPending.TargetVersion} ready for restart (newer version v{targetVersion} could not be staged: {stageResult?.Error}).");
+                        }
+                        else if (stageResult != null && stageResult.SkippedUnsatisfiedDependencies)
+                        {
+                            _autoUpdateState = AutoUpdateState.Idle;
+                            _autoUpdateStage = AutoUpdateStage.None;
+                            _autoUpdateError = null;
+                            McpLog.Info($"Update v{targetVersion} requires additional dependencies; please update via package manager.");
+                        }
+                        else
+                        {
+                            _autoUpdateState = AutoUpdateState.Failed;
+                            _autoUpdateStage = AutoUpdateStage.None;
+                            _autoUpdateError = stageResult?.Error ?? "Update failed.";
+                            McpLog.Warn($"Automatic update to v{targetVersion} failed: {_autoUpdateError}");
+                        }
                     }
 
                     NotifyUpdateStateChanged();
-                };
+                });
             }, TaskScheduler.Default);
         }
 
         private static void ReportAutoUpdateStage(AutoUpdateStage stage)
         {
-            EditorApplication.delayCall += () =>
+            PostToMainThread(() =>
             {
                 if (_autoUpdateState == AutoUpdateState.Updating && _autoUpdateStage != stage)
                 {
                     _autoUpdateStage = stage;
                     NotifyUpdateStateChanged();
                 }
-            };
+            });
         }
 
         public static void RetryAutoUpdate()

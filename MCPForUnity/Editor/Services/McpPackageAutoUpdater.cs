@@ -269,7 +269,15 @@ namespace MCPForUnity.Editor.Services
 
                 foreach (var prop in vpmDependencies.Properties())
                 {
-                    if (locked[prop.Name] == null)
+                    var lockedEntry = locked[prop.Name] as JObject;
+                    if (lockedEntry == null)
+                    {
+                        return false;
+                    }
+
+                    string lockedVersion = lockedEntry["version"]?.ToString()?.Trim();
+                    string requiredRange = prop.Value?.ToString()?.Trim();
+                    if (!IsSemVerRangeSatisfied(lockedVersion, requiredRange))
                     {
                         return false;
                     }
@@ -281,6 +289,119 @@ namespace MCPForUnity.Editor.Services
             {
                 return false;
             }
+        }
+
+        internal static bool IsSemVerRangeSatisfied(string installedVersion, string rangeExpression)
+        {
+            if (string.IsNullOrWhiteSpace(installedVersion))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(rangeExpression)
+                || string.Equals(rangeExpression.Trim(), "*", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            // Conservative: defer union ("||") or complex expressions to ALCOM/VCC.
+            if (rangeExpression.Contains("||"))
+            {
+                return false;
+            }
+
+            string[] tokens = rangeExpression.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 0)
+            {
+                return false;
+            }
+
+            foreach (string rawToken in tokens)
+            {
+                if (!SatisfiesSingleConstraint(installedVersion, rawToken.Trim()))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool SatisfiesSingleConstraint(string installedVersion, string constraint)
+        {
+            if (string.IsNullOrEmpty(constraint) || constraint == "*")
+            {
+                return true;
+            }
+
+            if (constraint.StartsWith(">=", StringComparison.Ordinal))
+            {
+                return PackageUpdateService.TryCompareVersions(installedVersion, constraint.Substring(2), out int cmp) && cmp >= 0;
+            }
+
+            if (constraint.StartsWith("<=", StringComparison.Ordinal))
+            {
+                return PackageUpdateService.TryCompareVersions(installedVersion, constraint.Substring(2), out int cmp) && cmp <= 0;
+            }
+
+            if (constraint.StartsWith(">", StringComparison.Ordinal))
+            {
+                return PackageUpdateService.TryCompareVersions(installedVersion, constraint.Substring(1), out int cmp) && cmp > 0;
+            }
+
+            if (constraint.StartsWith("<", StringComparison.Ordinal))
+            {
+                return PackageUpdateService.TryCompareVersions(installedVersion, constraint.Substring(1), out int cmp) && cmp < 0;
+            }
+
+            if (constraint.StartsWith("^", StringComparison.Ordinal))
+            {
+                string baseVer = constraint.Substring(1);
+                if (!TryParseCoreTriple(baseVer, out int maj, out int min, out int pat))
+                {
+                    return false;
+                }
+
+                string upper = maj > 0
+                    ? $"{maj + 1}.0.0"
+                    : (min > 0 ? $"0.{min + 1}.0" : $"0.0.{pat + 1}");
+
+                return PackageUpdateService.TryCompareVersions(installedVersion, baseVer, out int lowCmp) && lowCmp >= 0
+                    && PackageUpdateService.TryCompareVersions(installedVersion, upper, out int highCmp) && highCmp < 0;
+            }
+
+            if (constraint.StartsWith("~", StringComparison.Ordinal))
+            {
+                string baseVer = constraint.Substring(1);
+                if (!TryParseCoreTriple(baseVer, out int maj, out int min, out _))
+                {
+                    return false;
+                }
+
+                string upper = $"{maj}.{min + 1}.0";
+                return PackageUpdateService.TryCompareVersions(installedVersion, baseVer, out int lowCmp) && lowCmp >= 0
+                    && PackageUpdateService.TryCompareVersions(installedVersion, upper, out int highCmp) && highCmp < 0;
+            }
+
+            string exact = constraint.StartsWith("=", StringComparison.Ordinal) ? constraint.Substring(1) : constraint;
+            return PackageUpdateService.TryCompareVersions(installedVersion, exact, out int exactCmp) && exactCmp == 0;
+        }
+
+        private static bool TryParseCoreTriple(string version, out int major, out int minor, out int patch)
+        {
+            major = 0;
+            minor = 0;
+            patch = 0;
+            if (string.IsNullOrWhiteSpace(version))
+            {
+                return false;
+            }
+
+            var match = Regex.Match(version.Trim().TrimStart('v', 'V'), @"^(\d+)\.(\d+)\.(\d+)");
+            return match.Success
+                && int.TryParse(match.Groups[1].Value, out major)
+                && int.TryParse(match.Groups[2].Value, out minor)
+                && int.TryParse(match.Groups[3].Value, out patch);
         }
 
         /// <summary>
@@ -612,6 +733,9 @@ namespace MCPForUnity.Editor.Services
                 // Keep Packages/vpm-manifest.json synchronized so ALCOM / VCC sees the new version.
                 UpdateVpmManifest(projectRoot, record.PackageName, record.TargetVersion, record.VpmDependencies);
 
+                // Delete pending.json first so even if a transient lock prevents removing backup files,
+                // the applied update will never be reported as pending again.
+                TryDeleteFile(markerPath);
                 CleanupPendingRoot(pendingRoot);
                 return true;
             }
@@ -777,7 +901,9 @@ namespace MCPForUnity.Editor.Services
                     continue;
                 }
 
-                string normalizedEntry = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                string normalizedEntry = entry.FullName
+                    .Replace('/', Path.DirectorySeparatorChar)
+                    .Replace('\\', Path.DirectorySeparatorChar);
                 if (Path.IsPathRooted(normalizedEntry))
                 {
                     throw new InvalidDataException($"Archive entry has rooted path: {entry.FullName}");
@@ -868,7 +994,7 @@ namespace MCPForUnity.Editor.Services
             }
         }
 
-        private static async Task DefaultDownloadFileAsync(string url, string destinationPath, CancellationToken cancellationToken)
+        internal static async Task DefaultDownloadFileAsync(string url, string destinationPath, CancellationToken cancellationToken)
         {
             using var handler = new HttpClientHandler { AllowAutoRedirect = true };
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(3) };
@@ -924,7 +1050,7 @@ namespace MCPForUnity.Editor.Services
             }
         }
 
-        private static void MirrorDirectoryContents(string sourceDir, string targetDir)
+        internal static void MirrorDirectoryContents(string sourceDir, string targetDir)
         {
             Directory.CreateDirectory(targetDir);
 
@@ -934,6 +1060,7 @@ namespace MCPForUnity.Editor.Services
                 string name = Path.GetFileName(existingFile);
                 if (!File.Exists(Path.Combine(sourceDir, name)))
                 {
+                    ClearReadOnlyAttribute(existingFile);
                     File.Delete(existingFile);
                 }
             }
@@ -943,6 +1070,7 @@ namespace MCPForUnity.Editor.Services
                 string name = Path.GetFileName(existingDir);
                 if (!Directory.Exists(Path.Combine(sourceDir, name)))
                 {
+                    ClearReadOnlyAttributesRecursive(existingDir);
                     Directory.Delete(existingDir, recursive: true);
                 }
             }
@@ -951,6 +1079,10 @@ namespace MCPForUnity.Editor.Services
             foreach (string srcFile in Directory.GetFiles(sourceDir))
             {
                 string destFile = Path.Combine(targetDir, Path.GetFileName(srcFile));
+                if (File.Exists(destFile))
+                {
+                    ClearReadOnlyAttribute(destFile);
+                }
                 File.Copy(srcFile, destFile, overwrite: true);
             }
 
@@ -1004,12 +1136,38 @@ namespace MCPForUnity.Editor.Services
             return sb.Length > 0 ? sb.ToString() : "update";
         }
 
+        private static void ClearReadOnlyAttribute(string filePath)
+        {
+            try
+            {
+                var attrs = File.GetAttributes(filePath);
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(filePath, attrs & ~FileAttributes.ReadOnly);
+                }
+            }
+            catch { }
+        }
+
+        private static void ClearReadOnlyAttributesRecursive(string dirPath)
+        {
+            try
+            {
+                foreach (string file in Directory.GetFiles(dirPath, "*", SearchOption.AllDirectories))
+                {
+                    ClearReadOnlyAttribute(file);
+                }
+            }
+            catch { }
+        }
+
         private static void TryDeleteFile(string path)
         {
             try
             {
                 if (!string.IsNullOrEmpty(path) && File.Exists(path))
                 {
+                    ClearReadOnlyAttribute(path);
                     File.Delete(path);
                 }
             }
@@ -1022,6 +1180,7 @@ namespace MCPForUnity.Editor.Services
             {
                 if (!string.IsNullOrEmpty(path) && Directory.Exists(path))
                 {
+                    ClearReadOnlyAttributesRecursive(path);
                     Directory.Delete(path, recursive: true);
                 }
             }
