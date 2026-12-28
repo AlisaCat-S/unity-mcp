@@ -1,0 +1,167 @@
+name: Publish VPM Package & Listing
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "MCPForUnity/**"
+      - "Server/**"
+      - "vpm-fork.json"
+      - "scripts/build_vpm_release.py"
+      - ".github/workflows/vpm-publish.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional explicit version override (e.g. 10.4.1)"
+        required: false
+        default: ""
+        type: string
+      rebuild_index_only:
+        description: "Only rebuild GitHub Pages index.json from existing releases"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: vpm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Compute Pages URL
+        id: meta
+        shell: bash
+        run: |
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          OWNER_LOWER="${OWNER,,}"
+          echo "repo_url=https://${OWNER_LOWER}.github.io/${REPO}/index.json" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch existing VPM release tags
+        id: tags
+        if: ${{ inputs.rebuild_index_only != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG_PREFIX="$(python -c 'import json; print(json.load(open("vpm-fork.json"))["tagPrefix"])')"
+          TAGS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq ".[].tag_name" | grep -E "^${TAG_PREFIX}" | paste -sd, - || true)"
+          echo "existing_tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build VPM package and Python server wheel
+        id: build
+        if: ${{ inputs.rebuild_index_only != true }}
+        shell: bash
+        run: |
+          ARGS=(
+            scripts/build_vpm_release.py build
+            --github-repo "${GITHUB_REPOSITORY}"
+            --extra-existing-tags "${{ steps.tags.outputs.existing_tags }}"
+          )
+          if [[ -n "${{ inputs.version }}" ]]; then
+            ARGS+=(--override-version "${{ inputs.version }}")
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            ARGS+=(--force)
+          fi
+          python "${ARGS[@]}"
+
+      - name: Create GitHub Release
+        if: ${{ inputs.rebuild_index_only != true && steps.build.outputs.skipped != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.build.outputs.tag }}"
+          VERSION="${{ steps.build.outputs.version }}"
+          UPSTREAM_VER="${{ steps.build.outputs.upstream_version }}"
+          ZIP_PATH="${{ steps.build.outputs.zip_path }}"
+          WHEEL_PATH="${{ steps.build.outputs.wheel_path }}"
+          VER_JSON="${{ steps.build.outputs.version_json_path }}"
+
+          printf -v NOTES 'VPM package release **%s** (upstream base: `%s`, commit: `%s`).\n\n- Unity VPM package: `%s`\n- Python MCP server wheel: `%s`\n- ZIP SHA-256: `%s`\n' \
+            "$VERSION" "$UPSTREAM_VER" "$GITHUB_SHA" \
+            "${{ steps.build.outputs.zip_filename }}" \
+            "${{ steps.build.outputs.wheel_filename }}" \
+            "${{ steps.build.outputs.zip_sha256 }}"
+
+          gh release create "$TAG" \
+            "$ZIP_PATH" \
+            "$WHEEL_PATH" \
+            "$VER_JSON" \
+            --target "${GITHUB_SHA}" \
+            --title "MCP for Unity (VRC) ${VERSION}" \
+            --notes "$NOTES"
+
+          mkdir -p dist/manifests
+          cp "$VER_JSON" "dist/manifests/${TAG}.json"
+
+      - name: Collect all VPM version manifests from GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/manifests
+          TAG_PREFIX="$(python -c 'import json; print(json.load(open("vpm-fork.json"))["tagPrefix"])')"
+
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq ".[] | select(.draft == false and (.tag_name | startswith(\"${TAG_PREFIX}\"))) | {tag: .tag_name, asset: (.assets[] | select(.name == \"vpm-version.json\") | .url)} | \"\(.tag)\t\(.asset)\"" \
+          | while IFS=$'\t' read -r tag asset_url; do
+              [[ -z "$tag" || -z "$asset_url" ]] && continue
+              if [[ -f "dist/manifests/${tag}.json" ]]; then
+                continue
+              fi
+              echo "Downloading manifest for ${tag}..."
+              curl -fsSL \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/octet-stream" \
+                "$asset_url" \
+                -o "dist/manifests/${tag}.json"
+            done
+
+      - name: Build VPM index.json and landing page
+        shell: bash
+        run: |
+          python scripts/build_vpm_release.py index \
+            --github-repo "${GITHUB_REPOSITORY}" \
+            --repo-url "${{ steps.meta.outputs.repo_url }}" \
+            --manifests-dir dist/manifests \
+            --site-dir dist/site
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,10 @@
+{
+  "repoName": "MCP for Unity (VRC)",
+  "repoId": "com.alisacat.unity-mcp-vrc.vpm",
+  "repoAuthor": "AlisaCat-S",
+  "packageName": "com.alisacat.unity-mcp-vrc",
+  "displayName": "MCP for Unity (VRC)",
+  "tagPrefix": "vpm-v",
+  "vpmDependencies": {},
+  "hideInEditor": false
+}

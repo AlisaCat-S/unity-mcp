@@ -226,6 +226,13 @@ namespace MCPForUnity.Editor.Helpers
                 return resolved;
             }
 
+            // Custom server source declared in package.json (used by VPM fork builds to pin a matching wheel/git URL)
+            string customServerSource = GetPackageJson()?["mcpServerPackageSource"]?.ToString();
+            if (!string.IsNullOrEmpty(customServerSource))
+            {
+                return customServerSource;
+            }
+
             // Default to PyPI package (avoids Windows long path issues with git clone)
             string version = GetPackageVersion();
             if (version == "unknown")
