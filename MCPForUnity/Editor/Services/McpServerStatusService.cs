@@ -401,15 +401,11 @@ namespace MCPForUnity.Editor.Services
         private static bool _initialUpdateCheckScheduled;
         private static double _initialUpdateScheduledAt;
         private static bool _initialUpdateTimerSubscribed;
+        private static double _lastPeriodicUpdatePollTime;
+        private const double PeriodicUpdatePollSeconds = 60.0;
         private static bool _lastCheckWasManual;
         private static ManualUpdateCheckFeedback _manualUpdateFeedback = ManualUpdateCheckFeedback.None;
         private static double _manualUpdateFeedbackUntil;
-
-        private static AutoUpdateState _autoUpdateState = AutoUpdateState.Idle;
-        private static AutoUpdateStage _autoUpdateStage = AutoUpdateStage.None;
-        private static string _autoUpdateTargetVersion;
-        private static string _autoUpdateError;
-        private static bool _pendingUpdateRestored;
 
         public static event Action OnStateChanged;
         public static event Action OnUpdateStateChanged;
@@ -489,66 +485,15 @@ namespace MCPForUnity.Editor.Services
             }
         }
 
-        public static AutoUpdateState CurrentAutoUpdateState
-        {
-            get
-            {
-                EnsurePendingUpdateStateRestored();
-                return _autoUpdateState;
-            }
-        }
-
-        public static AutoUpdateStage CurrentAutoUpdateStage
-        {
-            get
-            {
-                EnsurePendingUpdateStateRestored();
-                return _autoUpdateStage;
-            }
-        }
-
-        public static string AutoUpdateTargetVersion
-        {
-            get
-            {
-                EnsurePendingUpdateStateRestored();
-                return _autoUpdateTargetVersion;
-            }
-        }
-
-        public static string AutoUpdateError => _autoUpdateError;
+        public static bool IsVpmPackage =>
+            MCPServiceLocator.Updates is PackageUpdateService concrete
+            && concrete.TryGetVpmUpdateInfo(out _, out _);
 
         public static bool HasUpdateAvailable =>
             _latestUpdateResult != null
             && _latestUpdateResult.CheckSucceeded
             && _latestUpdateResult.UpdateAvailable
             && !string.IsNullOrEmpty(_latestUpdateResult.LatestVersion);
-
-        private static void EnsurePendingUpdateStateRestored()
-        {
-            if (_pendingUpdateRestored || Application.isBatchMode)
-            {
-                return;
-            }
-
-            _pendingUpdateRestored = true;
-            try
-            {
-                string currentVersion = AssetPathUtility.GetPackageVersion();
-                var pending = McpPackageAutoUpdater.LoadPendingUpdate(currentVersion);
-                if (pending != null)
-                {
-                    _autoUpdateState = AutoUpdateState.PendingRestart;
-                    _autoUpdateStage = AutoUpdateStage.None;
-                    _autoUpdateTargetVersion = pending.TargetVersion;
-                    _autoUpdateError = null;
-                }
-            }
-            catch
-            {
-                // Non-fatal: fall back to fresh state.
-            }
-        }
 
         private static void SaveStartupTiming(StartupTimingReport report)
         {
@@ -1383,9 +1328,9 @@ namespace MCPForUnity.Editor.Services
             }
 
             _initialUpdateCheckScheduled = true;
-            EnsurePendingUpdateStateRestored();
 
-            // Instant cache hit check on main thread (0ms, no network).
+            // Instant cache hit check on main thread (0ms, no network) for domain reloads within
+            // the same Unity session; a fresh Editor launch always performs one background check.
             string currentVersion = AssetPathUtility.GetPackageVersion();
             if (!string.IsNullOrEmpty(currentVersion) && currentVersion != "unknown")
             {
@@ -1393,10 +1338,6 @@ namespace MCPForUnity.Editor.Services
                 if (cached != null)
                 {
                     _latestUpdateResult = cached;
-                    if (cached.CheckSucceeded && cached.UpdateAvailable)
-                    {
-                        TryStartAutoUpdate(cached, forceRetry: false);
-                    }
                     NotifyUpdateStateChanged();
                     return;
                 }
@@ -1408,6 +1349,38 @@ namespace MCPForUnity.Editor.Services
             {
                 _initialUpdateTimerSubscribed = true;
                 EditorApplication.update += PollDeferredInitialUpdateCheck;
+            }
+        }
+
+        /// <summary>
+        /// Periodically checks whether the cached update result has expired (e.g. after 30 minutes
+        /// in a long-running Unity session) and triggers a quiet background check when needed.
+        /// Never downloads or modifies any package files.
+        /// </summary>
+        public static void CheckForUpdatesIfCacheExpired()
+        {
+            if (Application.isBatchMode || _isCheckingUpdates || _initialUpdateTimerSubscribed
+                || EditorApplication.isCompiling || EditorApplication.isUpdating)
+            {
+                return;
+            }
+
+            double now = EditorApplication.timeSinceStartup;
+            if (now - _lastPeriodicUpdatePollTime < PeriodicUpdatePollSeconds)
+            {
+                return;
+            }
+            _lastPeriodicUpdatePollTime = now;
+
+            string currentVersion = AssetPathUtility.GetPackageVersion();
+            if (string.IsNullOrEmpty(currentVersion) || currentVersion == "unknown")
+            {
+                return;
+            }
+
+            if (MCPServiceLocator.Updates.TryGetCachedResult(currentVersion) == null)
+            {
+                CheckForUpdatesAsync(forceRefresh: false);
             }
         }
 
@@ -1458,10 +1431,6 @@ namespace MCPForUnity.Editor.Services
                 if (cached != null)
                 {
                     _latestUpdateResult = cached;
-                    if (cached.CheckSucceeded && cached.UpdateAvailable)
-                    {
-                        TryStartAutoUpdate(cached, forceRetry: false);
-                    }
                     NotifyUpdateStateChanged();
                     return;
                 }
@@ -1563,226 +1532,9 @@ namespace MCPForUnity.Editor.Services
                     }
 
                     _lastCheckWasManual = false;
-
-                    if (result != null && result.CheckSucceeded && result.UpdateAvailable && !string.IsNullOrEmpty(result.LatestVersion))
-                    {
-                        TryStartAutoUpdate(result, forceRetry: triggeredManual);
-                    }
-
                     NotifyUpdateStateChanged();
                 });
             }, TaskScheduler.Default);
-        }
-
-        /// <summary>
-        /// Automatically downloads, verifies, and stages an embedded VPM update in the background
-        /// without interrupting the active Unity session. No-op for local dev checkouts, UPM Git,
-        /// or Asset Store installs. Must be called on the Unity main thread.
-        /// </summary>
-        private static void TryStartAutoUpdate(UpdateCheckResult result, bool forceRetry)
-        {
-            if (Application.isBatchMode || result == null || !result.CheckSucceeded || !result.UpdateAvailable || string.IsNullOrEmpty(result.LatestVersion))
-            {
-                return;
-            }
-
-            EnsurePendingUpdateStateRestored();
-
-            if (_autoUpdateState == AutoUpdateState.Updating)
-            {
-                return;
-            }
-
-            var updateService = MCPServiceLocator.Updates;
-            if (_autoUpdateState == AutoUpdateState.PendingRestart
-                && !string.IsNullOrEmpty(_autoUpdateTargetVersion)
-                && !updateService.IsNewerVersion(result.LatestVersion, _autoUpdateTargetVersion))
-            {
-                // Already staged this version (or newer); wait for editor restart.
-                return;
-            }
-
-            if (!forceRetry
-                && _autoUpdateState == AutoUpdateState.Failed
-                && string.Equals(_autoUpdateTargetVersion, result.LatestVersion, StringComparison.Ordinal))
-            {
-                // Avoid infinite automatic retry loops for the same failed version.
-                return;
-            }
-
-            if (!McpPackageAutoUpdater.CanAutoUpdateInstalledVpmPackage(
-                    out string targetPackagePath,
-                    out string packageName,
-                    out string listingUrl,
-                    out _))
-            {
-                return;
-            }
-
-            string currentVersion = AssetPathUtility.GetPackageVersion();
-            string projectRoot = McpPackageAutoUpdater.GetProjectRoot();
-            string updateLogPath = McpPackageAutoUpdater.GetUpdateLogPath(projectRoot);
-            var concreteUpdates = updateService as PackageUpdateService ?? new PackageUpdateService();
-
-            // Capture uv path & PATH prepend on the main thread for optional runtime pre-warming.
-            string uvPath = null;
-            string extraPathPrepend = null;
-            try
-            {
-                var cmdBuilder = new ServerCommandBuilder();
-                string uvxPath = MCPServiceLocator.Paths.GetUvxPath();
-                if (!string.IsNullOrWhiteSpace(uvxPath))
-                {
-                    uvPath = cmdBuilder.BuildUvPathFromUvx(uvxPath);
-                }
-                extraPathPrepend = cmdBuilder.GetPlatformSpecificPathPrepend();
-            }
-            catch { }
-
-            EnsureMainThreadDispatchInitialized();
-
-            VpmPackageReleaseInfo initialRelease = result.VpmRelease;
-            string targetVersion = result.LatestVersion;
-
-            _autoUpdateState = AutoUpdateState.Updating;
-            _autoUpdateStage = initialRelease != null ? AutoUpdateStage.DownloadingPackage : AutoUpdateStage.FetchingMetadata;
-            _autoUpdateTargetVersion = targetVersion;
-            _autoUpdateError = null;
-            NotifyUpdateStateChanged();
-
-            Task.Run(async () =>
-            {
-                try
-                {
-                    VpmPackageReleaseInfo release = initialRelease;
-                    if (release == null || !string.Equals(release.Version, targetVersion, StringComparison.Ordinal))
-                    {
-                        ReportAutoUpdateStage(AutoUpdateStage.FetchingMetadata);
-                        release = concreteUpdates.FetchVpmReleaseInfo(currentVersion, listingUrl, packageName);
-                        if (release == null)
-                        {
-                            return new AutoUpdateStageResult
-                            {
-                                Success = false,
-                                TargetVersion = targetVersion,
-                                Error = "Could not load update package metadata."
-                            };
-                        }
-                    }
-
-                    return await McpPackageAutoUpdater.StageVpmUpdateAsync(
-                        projectRoot: projectRoot,
-                        targetPackagePath: targetPackagePath,
-                        currentVersion: currentVersion,
-                        release: release,
-                        uvPath: uvPath,
-                        extraPathPrepend: extraPathPrepend,
-                        updateLogPath: updateLogPath,
-                        onStageChanged: ReportAutoUpdateStage).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    return new AutoUpdateStageResult
-                    {
-                        Success = false,
-                        TargetVersion = targetVersion,
-                        Error = ex.Message
-                    };
-                }
-            }).ContinueWith(t =>
-            {
-                var stageResult = t.Status == TaskStatus.RanToCompletion
-                    ? t.Result
-                    : new AutoUpdateStageResult
-                    {
-                        Success = false,
-                        TargetVersion = targetVersion,
-                        Error = t.Exception?.GetBaseException()?.Message ?? "Update failed."
-                    };
-
-                PostToMainThread(() =>
-                {
-                    if (stageResult != null && stageResult.Success)
-                    {
-                        string stagedVersion = stageResult.TargetVersion ?? targetVersion;
-                        _autoUpdateState = AutoUpdateState.PendingRestart;
-                        _autoUpdateStage = AutoUpdateStage.None;
-                        _autoUpdateTargetVersion = stagedVersion;
-                        _autoUpdateError = null;
-
-                        if (!string.IsNullOrEmpty(stagedVersion)
-                            && !string.Equals(stagedVersion, targetVersion, StringComparison.Ordinal))
-                        {
-                            updateService.CacheFetchResult(currentVersion, stagedVersion);
-                            if (_latestUpdateResult != null)
-                            {
-                                _latestUpdateResult.LatestVersion = stagedVersion;
-                            }
-                        }
-
-                        McpLog.Info($"MCP for Unity v{_autoUpdateTargetVersion} is ready. Restart Unity to apply the update.");
-                    }
-                    else
-                    {
-                        // If an earlier update was already staged on disk, keep PendingRestart intact
-                        // so the user still sees "Restart needed" instead of hiding a ready update.
-                        var existingPending = McpPackageAutoUpdater.LoadPendingUpdate(currentVersion, projectRoot);
-                        if (existingPending != null)
-                        {
-                            _autoUpdateState = AutoUpdateState.PendingRestart;
-                            _autoUpdateStage = AutoUpdateStage.None;
-                            _autoUpdateTargetVersion = existingPending.TargetVersion;
-                            _autoUpdateError = null;
-                            McpLog.Info($"Keeping staged update v{existingPending.TargetVersion} ready for restart (newer version v{targetVersion} could not be staged: {stageResult?.Error}).");
-                        }
-                        else if (stageResult != null && stageResult.SkippedUnsatisfiedDependencies)
-                        {
-                            _autoUpdateState = AutoUpdateState.Idle;
-                            _autoUpdateStage = AutoUpdateStage.None;
-                            _autoUpdateError = null;
-                            McpLog.Info($"Update v{targetVersion} requires additional dependencies; please update via package manager.");
-                        }
-                        else
-                        {
-                            _autoUpdateState = AutoUpdateState.Failed;
-                            _autoUpdateStage = AutoUpdateStage.None;
-                            _autoUpdateError = stageResult?.Error ?? "Update failed.";
-                            McpLog.Warn($"Automatic update to v{targetVersion} failed: {_autoUpdateError}");
-                        }
-                    }
-
-                    NotifyUpdateStateChanged();
-                });
-            }, TaskScheduler.Default);
-        }
-
-        private static void ReportAutoUpdateStage(AutoUpdateStage stage)
-        {
-            PostToMainThread(() =>
-            {
-                if (_autoUpdateState == AutoUpdateState.Updating && _autoUpdateStage != stage)
-                {
-                    _autoUpdateStage = stage;
-                    NotifyUpdateStateChanged();
-                }
-            });
-        }
-
-        public static void RetryAutoUpdate()
-        {
-            if (_latestUpdateResult != null && _latestUpdateResult.CheckSucceeded && _latestUpdateResult.UpdateAvailable)
-            {
-                TryStartAutoUpdate(_latestUpdateResult, forceRetry: true);
-            }
-            else
-            {
-                CheckForUpdatesAsync(forceRefresh: true);
-            }
-        }
-
-        public static void RestartEditorToApplyUpdate()
-        {
-            McpPackageAutoUpdater.RestartEditorToApplyUpdate();
         }
 
         public static string GetUpdatePageUrl()

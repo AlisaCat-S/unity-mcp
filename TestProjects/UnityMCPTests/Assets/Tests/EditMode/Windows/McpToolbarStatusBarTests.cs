@@ -508,74 +508,7 @@ namespace MCPForUnityTests.Editor.Windows
         }
 
         [Test]
-        public void BuildDisplayModel_AutoUpdating_ShowsUpdatingOnStatusBarAndStageInTooltip()
-        {
-            var zhModel = McpToolbarStatusBarModel.BuildDisplayModel(
-                zh: true,
-                httpLocal: true,
-                serverReachable: true,
-                bridgeRunning: true,
-                phase: ServerOperationPhase.Idle,
-                elapsedSeconds: 0,
-                lastError: null,
-                currentVersion: "10.4.0",
-                hasUpdate: true,
-                latestVersion: "10.4.1",
-                checkingUpdates: false,
-                autoUpdateState: AutoUpdateState.Updating,
-                autoUpdateStage: AutoUpdateStage.DownloadingPackage,
-                autoUpdateTargetVersion: "10.4.1");
-
-            Assert.AreEqual(ToolbarVisualStateKind.Connected, zhModel.Kind);
-            Assert.AreEqual("MCP · 正在更新…", zhModel.StatusText);
-            Assert.IsTrue(zhModel.ShowUpdateHighlight);
-            Assert.IsFalse(zhModel.ShowUpdateBadge);
-            StringAssert.Contains("10.4.1", zhModel.StatusTooltip);
-            StringAssert.Contains("（下载更新包）", zhModel.StatusTooltip);
-            StringAssert.DoesNotContain("…）", zhModel.StatusTooltip);
-
-            var enModel = McpToolbarStatusBarModel.BuildDisplayModel(
-                zh: false,
-                httpLocal: true,
-                serverReachable: true,
-                bridgeRunning: true,
-                phase: ServerOperationPhase.Idle,
-                elapsedSeconds: 0,
-                lastError: null,
-                currentVersion: "10.4.0",
-                hasUpdate: true,
-                latestVersion: "10.4.1",
-                checkingUpdates: false,
-                autoUpdateState: AutoUpdateState.Updating,
-                autoUpdateStage: AutoUpdateStage.PreparingServerRuntime,
-                autoUpdateTargetVersion: "10.4.1");
-
-            Assert.AreEqual("MCP · Updating…", enModel.StatusText);
-            StringAssert.Contains("(Preparing updated server)", enModel.StatusTooltip);
-            StringAssert.DoesNotContain("…)", enModel.StatusTooltip);
-
-            // Active server startup still takes visual priority over background auto-update.
-            var busyPriority = McpToolbarStatusBarModel.BuildDisplayModel(
-                zh: true,
-                httpLocal: true,
-                serverReachable: false,
-                bridgeRunning: false,
-                phase: ServerOperationPhase.StartingServer,
-                elapsedSeconds: 2.0,
-                lastError: null,
-                currentVersion: "10.4.0",
-                hasUpdate: true,
-                latestVersion: "10.4.1",
-                checkingUpdates: false,
-                autoUpdateState: AutoUpdateState.Updating,
-                autoUpdateStage: AutoUpdateStage.DownloadingPackage,
-                autoUpdateTargetVersion: "10.4.1");
-
-            Assert.AreEqual("MCP · 启动中…", busyPriority.StatusText);
-        }
-
-        [Test]
-        public void BuildDisplayModel_AutoUpdatePendingRestart_ShowsWaitingForRestartOnStatusBarAndTooltip()
+        public void BuildDisplayModel_UpdateAvailable_GuidesUserToVccAlcomOrPackageManagerWithoutAutoUpdating()
         {
             var timing = new StartupTimingReport(
                 totalSeconds: 0.95,
@@ -587,7 +520,7 @@ namespace MCPForUnityTests.Editor.Windows
                 },
                 succeeded: true);
 
-            var zhModel = McpToolbarStatusBarModel.BuildDisplayModel(
+            var zhVpm = McpToolbarStatusBarModel.BuildDisplayModel(
                 zh: true,
                 httpLocal: true,
                 serverReachable: true,
@@ -595,22 +528,26 @@ namespace MCPForUnityTests.Editor.Windows
                 phase: ServerOperationPhase.Idle,
                 elapsedSeconds: 0,
                 lastError: null,
-                currentVersion: "10.4.0",
+                currentVersion: "10.4.3",
                 hasUpdate: true,
-                latestVersion: "10.4.1",
+                latestVersion: "10.4.4",
                 checkingUpdates: false,
                 lastStartupTiming: timing,
-                autoUpdateState: AutoUpdateState.PendingRestart,
-                autoUpdateTargetVersion: "10.4.1");
+                hasCheckedUpdates: true,
+                isVpmPackage: true);
 
-            Assert.AreEqual("MCP · 等待重启", zhModel.StatusText);
-            Assert.IsTrue(zhModel.ShowUpdateHighlight);
-            Assert.IsFalse(zhModel.ShowUpdateBadge);
-            StringAssert.Contains("本次启动耗时：950ms", zhModel.StatusTooltip);
-            StringAssert.Contains("已更新至 v10.4.1，等待重启生效", zhModel.StatusTooltip);
-            StringAssert.Contains("重启编辑器以生效", zhModel.StatusTooltip);
+            Assert.AreEqual(ToolbarVisualStateKind.Connected, zhVpm.Kind);
+            Assert.AreEqual("MCP · 已连接", zhVpm.StatusText);
+            Assert.IsTrue(zhVpm.ShowUpdateHighlight);
+            Assert.IsTrue(zhVpm.ShowUpdateBadge);
+            Assert.AreEqual("10.4.4", zhVpm.UpdateVersion);
+            StringAssert.Contains("本次启动耗时：950ms", zhVpm.StatusTooltip);
+            StringAssert.Contains("更新状态：有新版本 v10.4.4（当前 v10.4.3）", zhVpm.StatusTooltip);
+            StringAssert.Contains("请在 VCC 或 ALCOM 中更新", zhVpm.StatusTooltip);
+            StringAssert.DoesNotContain("等待重启", zhVpm.StatusTooltip);
+            StringAssert.DoesNotContain("正在更新", zhVpm.StatusTooltip);
 
-            var enModel = McpToolbarStatusBarModel.BuildDisplayModel(
+            var enVpm = McpToolbarStatusBarModel.BuildDisplayModel(
                 zh: false,
                 httpLocal: true,
                 serverReachable: true,
@@ -618,16 +555,35 @@ namespace MCPForUnityTests.Editor.Windows
                 phase: ServerOperationPhase.Idle,
                 elapsedSeconds: 0,
                 lastError: null,
+                currentVersion: "10.4.3",
+                hasUpdate: true,
+                latestVersion: "10.4.4",
+                checkingUpdates: false,
+                hasCheckedUpdates: true,
+                isVpmPackage: true);
+
+            Assert.AreEqual("MCP · Connected", enVpm.StatusText);
+            Assert.IsTrue(enVpm.ShowUpdateHighlight);
+            Assert.IsTrue(enVpm.ShowUpdateBadge);
+            StringAssert.Contains("New version v10.4.4 available (current v10.4.3)", enVpm.StatusTooltip);
+            StringAssert.Contains("Update via VCC or ALCOM", enVpm.StatusTooltip);
+
+            var zhNonVpm = McpToolbarStatusBarModel.BuildDisplayModel(
+                zh: true,
+                httpLocal: true,
+                serverReachable: false,
+                bridgeRunning: false,
+                phase: ServerOperationPhase.Idle,
+                elapsedSeconds: 0,
+                lastError: null,
                 currentVersion: "10.4.0",
                 hasUpdate: true,
                 latestVersion: "10.4.1",
                 checkingUpdates: false,
-                autoUpdateState: AutoUpdateState.PendingRestart,
-                autoUpdateTargetVersion: "10.4.1");
+                hasCheckedUpdates: true,
+                isVpmPackage: false);
 
-            Assert.AreEqual("MCP · Restart needed", enModel.StatusText);
-            StringAssert.Contains("waiting for restart", enModel.StatusTooltip);
-            StringAssert.Contains("Restart Editor to Apply", enModel.StatusTooltip);
+            StringAssert.Contains("请在 Package Manager 中更新", zhNonVpm.StatusTooltip);
         }
 
         [Test]

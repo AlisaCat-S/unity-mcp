@@ -128,19 +128,6 @@ namespace MCPForUnity.Editor.Windows
             };
         }
 
-        internal static string FormatAutoUpdateStage(bool zh, AutoUpdateStage stage)
-        {
-            return stage switch
-            {
-                AutoUpdateStage.FetchingMetadata => zh ? "获取更新信息" : "Fetching update info",
-                AutoUpdateStage.DownloadingPackage => zh ? "下载更新包" : "Downloading update",
-                AutoUpdateStage.VerifyingPackage => zh ? "校验更新包" : "Verifying update",
-                AutoUpdateStage.ExtractingPackage => zh ? "解压更新包" : "Extracting update",
-                AutoUpdateStage.PreparingServerRuntime => zh ? "准备新版服务" : "Preparing updated server",
-                _ => zh ? "准备更新" : "Preparing update"
-            };
-        }
-
         internal static ToolbarDisplayModel BuildDisplayModel(
             bool zh,
             bool httpLocal,
@@ -158,9 +145,7 @@ namespace MCPForUnity.Editor.Windows
             StartupTimingReport lastStartupTiming = null,
             bool hasCheckedUpdates = false,
             bool lastUpdateCheckFailed = false,
-            AutoUpdateState autoUpdateState = AutoUpdateState.Idle,
-            AutoUpdateStage autoUpdateStage = AutoUpdateStage.None,
-            string autoUpdateTargetVersion = null)
+            bool isVpmPackage = false)
         {
             ToolbarVisualStateKind kind;
             string statusText;
@@ -272,54 +257,21 @@ namespace MCPForUnity.Editor.Windows
                 actionEnabled = true;
             }
 
-            string effectiveUpdateVersion = !string.IsNullOrEmpty(autoUpdateTargetVersion)
-                ? autoUpdateTargetVersion
-                : latestVersion;
+            bool updateReadyToNotify = hasUpdate && !string.IsNullOrEmpty(latestVersion);
+            bool showUpdateHighlight = updateReadyToNotify;
+            bool showUpdateBadge = updateReadyToNotify;
 
-            bool showUpdateHighlight = false;
-            bool showUpdateBadge = false;
-
-            // Surface update progress / pending restart / manual check feedback on the front segment
+            // Surface manual check feedback on the front segment
             // (never overrides active server startup/shutdown phases).
-            if (phase == ServerOperationPhase.Idle)
+            if (phase == ServerOperationPhase.Idle && manualUpdateFeedback != ManualUpdateCheckFeedback.None)
             {
-                if (autoUpdateState == AutoUpdateState.Updating)
+                statusText = manualUpdateFeedback switch
                 {
-                    statusText = zh ? "MCP · 正在更新…" : "MCP · Updating…";
-                    showUpdateHighlight = true;
-                    showUpdateBadge = false;
-                }
-                else if (autoUpdateState == AutoUpdateState.PendingRestart)
-                {
-                    statusText = zh ? "MCP · 等待重启" : "MCP · Restart needed";
-                    showUpdateHighlight = true;
-                    showUpdateBadge = false;
-                }
-                else if (manualUpdateFeedback != ManualUpdateCheckFeedback.None)
-                {
-                    statusText = manualUpdateFeedback switch
-                    {
-                        ManualUpdateCheckFeedback.Checking => zh ? "MCP · 检查更新…" : "MCP · Checking…",
-                        ManualUpdateCheckFeedback.UpToDate => zh ? "MCP · 已是最新" : "MCP · Up to date",
-                        ManualUpdateCheckFeedback.Failed => zh ? "MCP · 检查失败" : "MCP · Check failed",
-                        _ => statusText
-                    };
-                    showUpdateHighlight = hasUpdate && !string.IsNullOrEmpty(latestVersion);
-                    showUpdateBadge = showUpdateHighlight;
-                }
-                else if (hasUpdate && !string.IsNullOrEmpty(latestVersion))
-                {
-                    showUpdateHighlight = true;
-                    showUpdateBadge = true;
-                }
-            }
-            else if (autoUpdateState == AutoUpdateState.Updating
-                     || autoUpdateState == AutoUpdateState.PendingRestart
-                     || (hasUpdate && !string.IsNullOrEmpty(latestVersion)))
-            {
-                showUpdateHighlight = true;
-                showUpdateBadge = autoUpdateState != AutoUpdateState.Updating
-                    && autoUpdateState != AutoUpdateState.PendingRestart;
+                    ManualUpdateCheckFeedback.Checking => zh ? "MCP · 检查更新…" : "MCP · Checking…",
+                    ManualUpdateCheckFeedback.UpToDate => zh ? "MCP · 已是最新" : "MCP · Up to date",
+                    ManualUpdateCheckFeedback.Failed => zh ? "MCP · 检查失败" : "MCP · Check failed",
+                    _ => statusText
+                };
             }
 
             var tooltipLines = new System.Text.StringBuilder();
@@ -359,49 +311,22 @@ namespace MCPForUnity.Editor.Windows
 
             bool knownVersion = !string.IsNullOrEmpty(currentVersion) && currentVersion != "unknown";
 
-            if (autoUpdateState == AutoUpdateState.Updating)
-            {
-                string stageDetail = FormatAutoUpdateStage(zh, autoUpdateStage);
-                tooltipLines.AppendLine(!string.IsNullOrEmpty(effectiveUpdateVersion)
-                    ? (zh
-                        ? $"更新状态：正在更新至 v{effectiveUpdateVersion}（{stageDetail}）"
-                        : $"Updates: Updating to v{effectiveUpdateVersion} ({stageDetail})")
-                    : (zh
-                        ? $"更新状态：正在更新（{stageDetail}）"
-                        : $"Updates: Updating ({stageDetail})"));
-            }
-            else if (autoUpdateState == AutoUpdateState.PendingRestart)
-            {
-                tooltipLines.AppendLine(!string.IsNullOrEmpty(effectiveUpdateVersion)
-                    ? (zh
-                        ? $"更新状态：已更新至 v{effectiveUpdateVersion}，等待重启生效"
-                        : $"Updates: Updated to v{effectiveUpdateVersion}, waiting for restart")
-                    : (zh
-                        ? "更新状态：更新已完成，等待重启生效"
-                        : "Updates: Update ready, waiting for restart"));
-            }
-            else if (checkingUpdates || manualUpdateFeedback == ManualUpdateCheckFeedback.Checking)
+            if (checkingUpdates || manualUpdateFeedback == ManualUpdateCheckFeedback.Checking)
             {
                 tooltipLines.AppendLine(zh ? "更新状态：正在检查更新…" : "Updates: Checking for updates…");
             }
-            else if (hasUpdate && !string.IsNullOrEmpty(latestVersion))
+            else if (updateReadyToNotify)
             {
-                if (autoUpdateState == AutoUpdateState.Failed)
-                {
-                    tooltipLines.AppendLine(zh
-                        ? $"更新状态：发现新版本 v{latestVersion}（自动更新失败，可在菜单中重试）"
-                        : $"Updates: Update available v{latestVersion} (auto-update failed, retry from menu)");
-                }
-                else
-                {
-                    tooltipLines.AppendLine(knownVersion
-                        ? (zh
-                            ? $"更新状态：发现新版本 v{latestVersion}（当前 v{currentVersion}）"
-                            : $"Updates: Update available v{latestVersion} (current v{currentVersion})")
-                        : (zh
-                            ? $"更新状态：发现新版本 v{latestVersion}"
-                            : $"Updates: Update available v{latestVersion}"));
-                }
+                tooltipLines.AppendLine(knownVersion
+                    ? (zh
+                        ? $"更新状态：有新版本 v{latestVersion}（当前 v{currentVersion}）"
+                        : $"Updates: New version v{latestVersion} available (current v{currentVersion})")
+                    : (zh
+                        ? $"更新状态：有新版本 v{latestVersion}"
+                        : $"Updates: New version v{latestVersion} available"));
+                tooltipLines.AppendLine(isVpmPackage
+                    ? (zh ? "请在 VCC 或 ALCOM 中更新" : "Update via VCC or ALCOM")
+                    : (zh ? "请在 Package Manager 中更新" : "Update via Package Manager"));
             }
             else if (manualUpdateFeedback == ManualUpdateCheckFeedback.Failed || lastUpdateCheckFailed)
             {
@@ -420,16 +345,7 @@ namespace MCPForUnity.Editor.Windows
                     : (zh ? "更新状态：待检查" : "Updates: Not checked yet"));
             }
 
-            if (autoUpdateState == AutoUpdateState.PendingRestart)
-            {
-                tooltipLines.Append(zh
-                    ? "点击打开主窗口，或在右侧菜单点击“重启编辑器以生效”"
-                    : "Click to open window, or choose \"Restart Editor to Apply\" from the menu");
-            }
-            else
-            {
-                tooltipLines.Append(zh ? "点击打开主窗口" : "Click to open MCP window");
-            }
+            tooltipLines.Append(zh ? "点击打开主窗口" : "Click to open MCP window");
 
             return new ToolbarDisplayModel(
                 kind,
@@ -439,7 +355,7 @@ namespace MCPForUnity.Editor.Windows
                 actionTooltip,
                 actionEnabled,
                 showUpdateHighlight: showUpdateHighlight,
-                updateVersion: effectiveUpdateVersion,
+                updateVersion: latestVersion,
                 showUpdateBadge: showUpdateBadge);
         }
     }
@@ -543,7 +459,6 @@ namespace MCPForUnity.Editor.Windows
             double now = EditorApplication.timeSinceStartup;
             bool attached = _rootContainer != null && _rootContainer.panel != null;
             bool busy = McpServerStatusService.IsOperationInProgress
-                || McpServerStatusService.CurrentAutoUpdateState == AutoUpdateState.Updating
                 || McpServerStatusService.ActiveManualUpdateFeedback != ManualUpdateCheckFeedback.None;
 
             double interval = !attached
@@ -568,6 +483,7 @@ namespace MCPForUnity.Editor.Windows
             if (!McpServerStatusService.IsOperationInProgress)
             {
                 McpServerStatusService.RequestReachabilityRefresh();
+                McpServerStatusService.CheckForUpdatesIfCacheExpired();
             }
 
             RefreshVisualsSafe();
@@ -945,32 +861,14 @@ namespace MCPForUnity.Editor.Windows
             bool serverUp = McpServerStatusService.IsLocalServerReachable;
             bool bridgeUp = McpServerStatusService.IsBridgeRunning();
             bool hasUpdate = McpServerStatusService.HasUpdateAvailable;
-            var autoUpdateState = McpServerStatusService.CurrentAutoUpdateState;
             string currentVersion = AssetPathUtility.GetPackageVersion();
             bool hasKnownVersion = !string.IsNullOrEmpty(currentVersion) && currentVersion != "unknown";
             string latestVersion = McpServerStatusService.LatestUpdateResult?.LatestVersion;
-            string targetVersion = !string.IsNullOrEmpty(McpServerStatusService.AutoUpdateTargetVersion)
-                ? McpServerStatusService.AutoUpdateTargetVersion
-                : latestVersion;
 
             var menu = new GenericMenu();
 
             string headerText;
-            if (autoUpdateState == AutoUpdateState.PendingRestart)
-            {
-                headerText = !string.IsNullOrEmpty(targetVersion)
-                    ? (zh
-                        ? $"已更新至 v{targetVersion}（等待重启）"
-                        : $"Updated to v{targetVersion} (restart needed)")
-                    : (zh ? "更新已完成（等待重启）" : "Update ready (restart needed)");
-            }
-            else if (autoUpdateState == AutoUpdateState.Updating)
-            {
-                headerText = !string.IsNullOrEmpty(targetVersion)
-                    ? (zh ? $"正在更新至 v{targetVersion}…" : $"Updating to v{targetVersion}…")
-                    : (zh ? "正在更新…" : "Updating…");
-            }
-            else if (hasUpdate)
+            if (hasUpdate)
             {
                 headerText = hasKnownVersion
                     ? (zh
@@ -1044,20 +942,7 @@ namespace MCPForUnity.Editor.Windows
 
             menu.AddSeparator(string.Empty);
 
-            if (autoUpdateState == AutoUpdateState.PendingRestart)
-            {
-                menu.AddItem(
-                    new GUIContent(zh ? "重启编辑器以生效" : "Restart Editor to Apply"),
-                    false,
-                    McpServerStatusService.RestartEditorToApplyUpdate);
-            }
-            else if (autoUpdateState == AutoUpdateState.Updating)
-            {
-                menu.AddDisabledItem(new GUIContent(!string.IsNullOrEmpty(targetVersion)
-                    ? (zh ? $"正在更新至 v{targetVersion}…" : $"Updating to v{targetVersion}…")
-                    : (zh ? "正在更新…" : "Updating…")));
-            }
-            else if (McpServerStatusService.IsCheckingUpdates)
+            if (McpServerStatusService.IsCheckingUpdates)
             {
                 menu.AddDisabledItem(new GUIContent(zh ? "正在检查更新…" : "Checking for Updates…"));
             }
@@ -1069,15 +954,7 @@ namespace MCPForUnity.Editor.Windows
                     () => McpServerStatusService.CheckForUpdatesAsync(forceRefresh: true));
             }
 
-            if (autoUpdateState == AutoUpdateState.Failed && hasUpdate)
-            {
-                menu.AddItem(
-                    new GUIContent(zh ? $"重试更新 (v{latestVersion})" : $"Retry Update (v{latestVersion})"),
-                    false,
-                    McpServerStatusService.RetryAutoUpdate);
-            }
-
-            if (hasUpdate && autoUpdateState != AutoUpdateState.PendingRestart)
+            if (hasUpdate)
             {
                 menu.AddItem(
                     new GUIContent(zh ? $"查看更新 (v{latestVersion})" : $"View Update (v{latestVersion})"),
@@ -1153,9 +1030,7 @@ namespace MCPForUnity.Editor.Windows
                 lastStartupTiming: McpServerStatusService.LastStartupTiming,
                 hasCheckedUpdates: McpServerStatusService.HasCompletedUpdateCheck,
                 lastUpdateCheckFailed: McpServerStatusService.LastUpdateCheckFailed,
-                autoUpdateState: McpServerStatusService.CurrentAutoUpdateState,
-                autoUpdateStage: McpServerStatusService.CurrentAutoUpdateStage,
-                autoUpdateTargetVersion: McpServerStatusService.AutoUpdateTargetVersion);
+                isVpmPackage: McpServerStatusService.IsVpmPackage);
 
             ApplyDisplayModel(model, zh);
         }

@@ -1,5 +1,7 @@
 using System;
+using System.Globalization;
 using System.Net;
+using System.Net.Cache;
 using System.Text.RegularExpressions;
 using MCPForUnity.Editor.Constants;
 using MCPForUnity.Editor.Helpers;
@@ -10,21 +12,7 @@ using PackageInfo = UnityEditor.PackageManager.PackageInfo;
 namespace MCPForUnity.Editor.Services
 {
     /// <summary>
-    /// Parsed release entry from a VPM index.json listing for a specific package version.
-    /// </summary>
-    internal sealed class VpmPackageReleaseInfo
-    {
-        public string PackageName { get; set; }
-        public string Version { get; set; }
-        public string ZipUrl { get; set; }
-        public string ZipSha256 { get; set; }
-        public string ServerPackageSource { get; set; }
-        public string ChangelogUrl { get; set; }
-        public JObject VpmDependencies { get; set; }
-    }
-
-    /// <summary>
-    /// Service for checking package updates from GitHub or Asset Store metadata
+    /// Service for checking package updates from VPM listings, GitHub, or Asset Store metadata
     /// </summary>
     public class PackageUpdateService : IPackageUpdateService
     {
@@ -35,6 +23,8 @@ namespace MCPForUnity.Editor.Services
         private const string CachedBetaVersionKey = EditorPrefKeys.LatestKnownVersion + ".beta";
         private const string LastVpmCheckDateKey = EditorPrefKeys.LastUpdateCheck + ".vpm";
         private const string CachedVpmVersionKey = EditorPrefKeys.LatestKnownVersion + ".vpm";
+        private const string VpmCheckedThisSessionKey = "MCPForUnity.VpmUpdateCheckedThisSession";
+        internal static readonly TimeSpan VpmCacheTtl = TimeSpan.FromMinutes(30);
         private const string LastAssetStoreCheckDateKey = EditorPrefKeys.LastAssetStoreUpdateCheck;
         private const string CachedAssetStoreVersionKey = EditorPrefKeys.LatestKnownAssetStoreVersion;
         private const string MainPackageJsonUrl = "https://raw.githubusercontent.com/CoplayDev/unity-mcp/main/MCPForUnity/package.json";
@@ -128,8 +118,9 @@ namespace MCPForUnity.Editor.Services
                 var fetchedVpm = FetchAndCompareVpm(currentVersion, vpmListingUrl, vpmPackageName);
                 if (fetchedVpm.CheckSucceeded && !string.IsNullOrEmpty(fetchedVpm.LatestVersion))
                 {
-                    EditorPrefs.SetString(LastVpmCheckDateKey, DateTime.Now.ToString("yyyy-MM-dd"));
+                    EditorPrefs.SetString(LastVpmCheckDateKey, DateTime.UtcNow.ToString("O"));
                     EditorPrefs.SetString(CachedVpmVersionKey, fetchedVpm.LatestVersion);
+                    SessionState.SetBool(VpmCheckedThisSessionKey, true);
                 }
                 return fetchedVpm;
             }
@@ -188,12 +179,51 @@ namespace MCPForUnity.Editor.Services
             };
         }
 
+        internal static bool IsVpmCacheFresh(string cachedTimestampRaw, DateTime utcNow)
+        {
+            if (string.IsNullOrWhiteSpace(cachedTimestampRaw))
+            {
+                return false;
+            }
+
+            // Require a full UTC ISO-8601 timestamp (legacy "yyyy-MM-dd" entries are treated as expired
+            // so same-day releases are never hidden by day-level caching).
+            if (cachedTimestampRaw.IndexOf('T') < 0)
+            {
+                return false;
+            }
+
+            if (!DateTime.TryParse(
+                    cachedTimestampRaw,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind,
+                    out var checkedUtc))
+            {
+                return false;
+            }
+
+            if (checkedUtc.Kind == DateTimeKind.Local)
+            {
+                checkedUtc = checkedUtc.ToUniversalTime();
+            }
+
+            TimeSpan age = utcNow - checkedUtc;
+            return age >= TimeSpan.Zero && age < VpmCacheTtl;
+        }
+
         private UpdateCheckResult TryGetCachedVpmResult(string currentVersion)
         {
-            string lastCheckDate = EditorPrefs.GetString(LastVpmCheckDateKey, "");
+            // Always perform a fresh background check once per Unity Editor session so restarting
+            // Unity reliably detects same-day VPM releases, while domain reloads reuse the cache.
+            if (!SessionState.GetBool(VpmCheckedThisSessionKey, false))
+            {
+                return null;
+            }
+
+            string lastCheckRaw = EditorPrefs.GetString(LastVpmCheckDateKey, "");
             string cachedLatestVersion = EditorPrefs.GetString(CachedVpmVersionKey, "");
 
-            if (lastCheckDate == DateTime.Now.ToString("yyyy-MM-dd") && !string.IsNullOrEmpty(cachedLatestVersion))
+            if (IsVpmCacheFresh(lastCheckRaw, DateTime.UtcNow) && !string.IsNullOrEmpty(cachedLatestVersion))
             {
                 return new UpdateCheckResult
                 {
@@ -262,17 +292,9 @@ namespace MCPForUnity.Editor.Services
         /// </summary>
         internal UpdateCheckResult FetchAndCompareVpm(string currentVersion, string listingUrl, string packageName)
         {
-            VpmPackageReleaseInfo releaseInfo = null;
-            string latestVersion;
-            if (GetType() == typeof(PackageUpdateService))
-            {
-                releaseInfo = DownloadLatestReleaseFromVpmListing(listingUrl, packageName, IsPreReleaseVersion(currentVersion));
-                latestVersion = releaseInfo?.Version;
-            }
-            else
-            {
-                latestVersion = FetchLatestVersionFromVpmListing(listingUrl, packageName);
-            }
+            string latestVersion = GetType() == typeof(PackageUpdateService)
+                ? DownloadLatestVersionFromVpmListing(listingUrl, packageName, IsPreReleaseVersion(currentVersion))
+                : FetchLatestVersionFromVpmListing(listingUrl, packageName);
 
             if (!string.IsNullOrEmpty(latestVersion))
             {
@@ -281,8 +303,7 @@ namespace MCPForUnity.Editor.Services
                     CheckSucceeded = true,
                     LatestVersion = latestVersion,
                     UpdateAvailable = IsNewerVersion(latestVersion, currentVersion),
-                    Message = "Successfully checked for updates",
-                    VpmRelease = releaseInfo
+                    Message = "Successfully checked for updates"
                 };
             }
 
@@ -292,14 +313,6 @@ namespace MCPForUnity.Editor.Services
                 UpdateAvailable = false,
                 Message = "Failed to check for updates (network issue or offline)"
             };
-        }
-
-        /// <summary>
-        /// Thread-safe fetch of the latest VPM release metadata from a VPM listing index.json.
-        /// </summary>
-        internal VpmPackageReleaseInfo FetchVpmReleaseInfo(string currentVersion, string listingUrl, string packageName)
-        {
-            return DownloadLatestReleaseFromVpmListing(listingUrl, packageName, IsPreReleaseVersion(currentVersion));
         }
 
         /// <inheritdoc/>
@@ -337,8 +350,9 @@ namespace MCPForUnity.Editor.Services
 
             if (TryGetVpmUpdateInfo(out _, out _))
             {
-                EditorPrefs.SetString(LastVpmCheckDateKey, DateTime.Now.ToString("yyyy-MM-dd"));
+                EditorPrefs.SetString(LastVpmCheckDateKey, DateTime.UtcNow.ToString("O"));
                 EditorPrefs.SetString(CachedVpmVersionKey, fetchedVersion);
+                SessionState.SetBool(VpmCheckedThisSessionKey, true);
                 return;
             }
 
@@ -531,6 +545,7 @@ namespace MCPForUnity.Editor.Services
             EditorPrefs.DeleteKey(CachedBetaVersionKey);
             EditorPrefs.DeleteKey(LastVpmCheckDateKey);
             EditorPrefs.DeleteKey(CachedVpmVersionKey);
+            SessionState.EraseBool(VpmCheckedThisSessionKey);
             EditorPrefs.DeleteKey(LastAssetStoreCheckDateKey);
             EditorPrefs.DeleteKey(CachedAssetStoreVersionKey);
         }
@@ -546,27 +561,7 @@ namespace MCPForUnity.Editor.Services
             out string latestVersion,
             bool includePrereleases = true)
         {
-            if (TryParseLatestReleaseFromVpmIndex(indexJson, packageName, out var release, includePrereleases))
-            {
-                latestVersion = release.Version;
-                return true;
-            }
-
             latestVersion = null;
-            return false;
-        }
-
-        /// <summary>
-        /// Parses the highest SemVer release entry (version, zip URL, SHA-256, server wheel URL, dependencies)
-        /// for <paramref name="packageName"/> from a VPM index.json payload.
-        /// </summary>
-        internal static bool TryParseLatestReleaseFromVpmIndex(
-            string indexJson,
-            string packageName,
-            out VpmPackageReleaseInfo releaseInfo,
-            bool includePrereleases = true)
-        {
-            releaseInfo = null;
             if (string.IsNullOrWhiteSpace(indexJson) || string.IsNullOrWhiteSpace(packageName))
             {
                 return false;
@@ -581,7 +576,6 @@ namespace MCPForUnity.Editor.Services
                     return false;
                 }
 
-                string matchedPackageName = packageName;
                 JToken packageToken = packages[packageName];
                 if (packageToken == null)
                 {
@@ -589,7 +583,6 @@ namespace MCPForUnity.Editor.Services
                     {
                         if (string.Equals(prop.Name, packageName, StringComparison.OrdinalIgnoreCase))
                         {
-                            matchedPackageName = prop.Name;
                             packageToken = prop.Value;
                             break;
                         }
@@ -604,10 +597,8 @@ namespace MCPForUnity.Editor.Services
 
                 ParsedVersion bestStableParsed = default;
                 string bestStableRaw = null;
-                JObject bestStableEntry = null;
                 ParsedVersion bestAnyParsed = default;
                 string bestAnyRaw = null;
-                JObject bestAnyEntry = null;
                 foreach (var prop in versions.Properties())
                 {
                     if (!TryParseVersion(prop.Name, out var candidate))
@@ -616,12 +607,10 @@ namespace MCPForUnity.Editor.Services
                     }
 
                     string cleanRaw = prop.Name.Trim().TrimStart('v', 'V');
-                    var entryObj = prop.Value as JObject;
                     if (bestAnyRaw == null || CompareVersions(candidate, bestAnyParsed) > 0)
                     {
                         bestAnyParsed = candidate;
                         bestAnyRaw = cleanRaw;
-                        bestAnyEntry = entryObj;
                     }
 
                     if (!candidate.IsPrerelease
@@ -629,30 +618,17 @@ namespace MCPForUnity.Editor.Services
                     {
                         bestStableParsed = candidate;
                         bestStableRaw = cleanRaw;
-                        bestStableEntry = entryObj;
                     }
                 }
 
                 bool pickStable = !includePrereleases && !string.IsNullOrEmpty(bestStableRaw);
                 string selected = pickStable ? bestStableRaw : bestAnyRaw;
-                JObject selectedEntry = pickStable ? bestStableEntry : bestAnyEntry;
                 if (string.IsNullOrEmpty(selected))
                 {
                     return false;
                 }
 
-                releaseInfo = new VpmPackageReleaseInfo
-                {
-                    PackageName = selectedEntry?["name"]?.ToString()?.Trim() ?? matchedPackageName,
-                    Version = selected,
-                    ZipUrl = selectedEntry?["url"]?.ToString()?.Trim(),
-                    ZipSha256 = selectedEntry?["zipSHA256"]?.ToString()?.Trim(),
-                    ServerPackageSource = selectedEntry?["mcpServerPackageSource"]?.ToString()?.Trim(),
-                    ChangelogUrl = selectedEntry?["changelogUrl"]?.ToString()?.Trim(),
-                    VpmDependencies = selectedEntry?["vpmDependencies"] is JObject deps
-                        ? (JObject)deps.DeepClone()
-                        : new JObject()
-                };
+                latestVersion = selected;
                 return true;
             }
             catch
@@ -661,15 +637,33 @@ namespace MCPForUnity.Editor.Services
             }
         }
 
+        internal static string BuildCacheBustedUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                return url;
+            }
+
+            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                return url;
+            }
+
+            long ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            char sep = url.IndexOf('?') >= 0 ? '&' : '?';
+            return $"{url}{sep}_t={ts}";
+        }
+
         /// <summary>
         /// Fetches the latest version for a VPM package from its VPM listing index.json.
         /// </summary>
         protected virtual string FetchLatestVersionFromVpmListing(string listingUrl, string packageName)
         {
-            return DownloadLatestReleaseFromVpmListing(listingUrl, packageName, includePrereleases: true)?.Version;
+            return DownloadLatestVersionFromVpmListing(listingUrl, packageName, includePrereleases: true);
         }
 
-        private VpmPackageReleaseInfo DownloadLatestReleaseFromVpmListing(string listingUrl, string packageName, bool includePrereleases)
+        private string DownloadLatestVersionFromVpmListing(string listingUrl, string packageName, bool includePrereleases)
         {
             if (string.IsNullOrWhiteSpace(listingUrl) || string.IsNullOrWhiteSpace(packageName))
             {
@@ -681,9 +675,9 @@ namespace MCPForUnity.Editor.Services
                 using (var client = CreateWebClient())
                 {
                     client.Headers.Add("User-Agent", "Unity-MCPForUnity-UpdateChecker");
-                    string jsonContent = client.DownloadString(listingUrl);
-                    return TryParseLatestReleaseFromVpmIndex(jsonContent, packageName, out var release, includePrereleases)
-                        ? release
+                    string jsonContent = client.DownloadString(BuildCacheBustedUrl(listingUrl));
+                    return TryParseLatestVersionFromVpmIndex(jsonContent, packageName, out string latest, includePrereleases)
+                        ? latest
                         : null;
                 }
             }
@@ -786,6 +780,7 @@ namespace MCPForUnity.Editor.Services
             {
                 _timeoutMs = timeoutMs;
                 Encoding = System.Text.Encoding.UTF8;
+                CachePolicy = new RequestCachePolicy(RequestCacheLevel.BypassCache);
             }
 
             protected override WebRequest GetWebRequest(Uri address)
@@ -798,6 +793,8 @@ namespace MCPForUnity.Editor.Services
                     if (request is HttpWebRequest httpRequest)
                     {
                         httpRequest.ReadWriteTimeout = _timeoutMs;
+                        httpRequest.Headers[HttpRequestHeader.CacheControl] = "no-cache";
+                        httpRequest.Headers[HttpRequestHeader.Pragma] = "no-cache";
                     }
                 }
 

@@ -85,11 +85,5 @@ namespace MCPForUnity.Editor.Services
         /// Optional message about the check result
         /// </summary>
         public string Message { get; set; }
-
-        /// <summary>
-        /// Optional VPM release metadata parsed from the VPM listing index.json.
-        /// Populated for VPM package installations to enable background auto-updates.
-        /// </summary>
-        internal VpmPackageReleaseInfo VpmRelease { get; set; }
     }
 }

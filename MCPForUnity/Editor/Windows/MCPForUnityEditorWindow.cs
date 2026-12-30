@@ -274,23 +274,11 @@ namespace MCPForUnity.Editor.Windows
             // Initialize version label
             UpdateVersionLabel();
 
-            // Clicking the update banner restarts Unity when an update is ready,
-            // or opens the update page when a manual update is available.
+            // Clicking the update banner opens the update page so the user can update via VCC / ALCOM or Package Manager.
             if (updateNotification != null)
             {
                 updateNotification.RegisterCallback<ClickEvent>(_ =>
                 {
-                    if (McpServerStatusService.CurrentAutoUpdateState == AutoUpdateState.PendingRestart)
-                    {
-                        McpServerStatusService.RestartEditorToApplyUpdate();
-                        return;
-                    }
-
-                    if (McpServerStatusService.CurrentAutoUpdateState == AutoUpdateState.Updating)
-                    {
-                        return;
-                    }
-
                     if (McpServerStatusService.HasUpdateAvailable)
                     {
                         string url = McpServerStatusService.GetUpdatePageUrl();
@@ -578,36 +566,13 @@ namespace MCPForUnity.Editor.Windows
 
         private void ApplyUpdateCheckResult(UpdateCheckResult result, string currentVersion)
         {
-            var autoState = McpServerStatusService.CurrentAutoUpdateState;
-            string targetVersion = !string.IsNullOrEmpty(McpServerStatusService.AutoUpdateTargetVersion)
-                ? McpServerStatusService.AutoUpdateTargetVersion
-                : result?.LatestVersion;
-
-            if (autoState == AutoUpdateState.Updating)
-            {
-                string stage = McpToolbarStatusBarModel.FormatAutoUpdateStage(false, McpServerStatusService.CurrentAutoUpdateStage);
-                updateNotificationText.text = !string.IsNullOrEmpty(targetVersion)
-                    ? $"Updating to v{targetVersion} — {stage}…"
-                    : $"Updating — {stage}…";
-                updateNotificationText.tooltip = updateNotificationText.text;
-                updateNotification.AddToClassList("visible");
-                return;
-            }
-
-            if (autoState == AutoUpdateState.PendingRestart)
-            {
-                updateNotificationText.text = !string.IsNullOrEmpty(targetVersion)
-                    ? $"Updated to v{targetVersion} — Restart Unity to apply"
-                    : "Update ready — Restart Unity to apply";
-                updateNotificationText.tooltip = "Click to restart Unity and apply the update";
-                updateNotification.AddToClassList("visible");
-                return;
-            }
-
             if (result != null && result.CheckSucceeded && result.UpdateAvailable && !string.IsNullOrEmpty(result.LatestVersion))
             {
+                bool isVpm = McpServerStatusService.IsVpmPackage;
                 updateNotificationText.text = $"Update available: v{result.LatestVersion}  (current: v{currentVersion})";
-                updateNotificationText.tooltip = $"Latest version: v{result.LatestVersion}\nCurrent version: v{currentVersion}";
+                updateNotificationText.tooltip = isVpm
+                    ? $"Latest version: v{result.LatestVersion}\nCurrent version: v{currentVersion}\nUpdate via VCC or ALCOM"
+                    : $"Latest version: v{result.LatestVersion}\nCurrent version: v{currentVersion}\nUpdate via Package Manager";
                 updateNotification.AddToClassList("visible");
             }
             else

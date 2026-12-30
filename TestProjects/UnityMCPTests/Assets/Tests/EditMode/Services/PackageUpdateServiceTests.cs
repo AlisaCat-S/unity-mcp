@@ -13,6 +13,7 @@ namespace MCPForUnityTests.Editor.Services
         private const string TestCachedVersionKey = EditorPrefKeys.LatestKnownVersion;
         private const string TestVpmLastCheckDateKey = EditorPrefKeys.LastUpdateCheck + ".vpm";
         private const string TestVpmCachedVersionKey = EditorPrefKeys.LatestKnownVersion + ".vpm";
+        private const string TestVpmCheckedSessionKey = "MCPForUnity.VpmUpdateCheckedThisSession";
         private const string TestAssetStoreLastCheckDateKey = EditorPrefKeys.LastAssetStoreUpdateCheck;
         private const string TestAssetStoreCachedVersionKey = EditorPrefKeys.LatestKnownAssetStoreVersion;
 
@@ -58,6 +59,7 @@ namespace MCPForUnityTests.Editor.Services
             {
                 EditorPrefs.DeleteKey(TestVpmCachedVersionKey);
             }
+            SessionState.EraseBool(TestVpmCheckedSessionKey);
         }
 
         [Test]
@@ -415,7 +417,7 @@ namespace MCPForUnityTests.Editor.Services
             Assert.IsTrue(mockService.VpmFetchCalled);
             Assert.IsFalse(mockService.GitFetchCalled);
 
-            // Second call uses today's VPM cache without fetching again.
+            // Second call in the same Unity session uses the VPM TTL cache without fetching again.
             mockService.ResetVpmFetchFlag();
             var second = mockService.CheckForUpdate("10.4.0");
             Assert.IsTrue(second.CheckSucceeded);
@@ -423,59 +425,57 @@ namespace MCPForUnityTests.Editor.Services
             Assert.AreEqual("10.4.2", second.LatestVersion);
             Assert.IsFalse(mockService.VpmFetchCalled);
 
-            // ClearCache clears the VPM cache keys as well.
+            // Simulating a Unity Editor restart clears SessionState, forcing a fresh VPM fetch
+            // so same-day releases (e.g. 10.4.3 -> 10.4.4) are detected immediately on restart.
+            SessionState.EraseBool(TestVpmCheckedSessionKey);
+            mockService.VpmFetchResult = "10.4.4";
+            mockService.ResetVpmFetchFlag();
+            var afterRestart = mockService.CheckForUpdate("10.4.3");
+            Assert.IsTrue(afterRestart.CheckSucceeded);
+            Assert.IsTrue(afterRestart.UpdateAvailable);
+            Assert.AreEqual("10.4.4", afterRestart.LatestVersion);
+            Assert.IsTrue(mockService.VpmFetchCalled);
+
+            // ClearCache clears both EditorPrefs and SessionState VPM cache keys.
             mockService.ClearCache();
             Assert.IsFalse(EditorPrefs.HasKey(TestVpmLastCheckDateKey));
             Assert.IsFalse(EditorPrefs.HasKey(TestVpmCachedVersionKey));
+            Assert.IsFalse(SessionState.GetBool(TestVpmCheckedSessionKey, false));
         }
 
         [Test]
-        public void TryParseLatestReleaseFromVpmIndex_ExtractsFullReleaseMetadata()
+        public void IsVpmCacheFresh_RespectsShortTtlAndRejectsLegacyDateOnlyEntries()
         {
-            const string json = @"{
-                ""name"": ""MCP for Unity (VRC)"",
-                ""packages"": {
-                    ""com.alisacat.unity-mcp-vrc"": {
-                        ""versions"": {
-                            ""10.4.0"": {
-                                ""name"": ""com.alisacat.unity-mcp-vrc"",
-                                ""version"": ""10.4.0"",
-                                ""url"": ""https://example.com/pkg-10.4.0.zip"",
-                                ""zipSHA256"": ""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""
-                            },
-                            ""10.4.1"": {
-                                ""name"": ""com.alisacat.unity-mcp-vrc"",
-                                ""version"": ""10.4.1"",
-                                ""url"": ""https://github.com/AlisaCat-S/unity-mcp/releases/download/vpm-v10.4.1/com.alisacat.unity-mcp-vrc-10.4.1.zip"",
-                                ""zipSHA256"": ""bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"",
-                                ""mcpServerPackageSource"": ""https://github.com/AlisaCat-S/unity-mcp/releases/download/vpm-v10.4.1/mcpforunityserver-10.4.1-py3-none-any.whl"",
-                                ""changelogUrl"": ""https://github.com/AlisaCat-S/unity-mcp/releases/tag/vpm-v10.4.1"",
-                                ""vpmDependencies"": {}
-                            }
-                        }
-                    }
-                }
-            }";
+            DateTime now = new DateTime(2026, 12, 30, 12, 0, 0, DateTimeKind.Utc);
 
-            bool ok = PackageUpdateService.TryParseLatestReleaseFromVpmIndex(
-                json, "com.alisacat.unity-mcp-vrc", out var release, includePrereleases: false);
-
-            Assert.IsTrue(ok);
-            Assert.IsNotNull(release);
-            Assert.AreEqual("com.alisacat.unity-mcp-vrc", release.PackageName);
-            Assert.AreEqual("10.4.1", release.Version);
-            Assert.AreEqual("https://github.com/AlisaCat-S/unity-mcp/releases/download/vpm-v10.4.1/com.alisacat.unity-mcp-vrc-10.4.1.zip", release.ZipUrl);
-            Assert.AreEqual("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", release.ZipSha256);
-            Assert.AreEqual("https://github.com/AlisaCat-S/unity-mcp/releases/download/vpm-v10.4.1/mcpforunityserver-10.4.1-py3-none-any.whl", release.ServerPackageSource);
-            Assert.AreEqual(0, release.VpmDependencies.Count);
+            Assert.IsTrue(PackageUpdateService.IsVpmCacheFresh(now.AddMinutes(-10).ToString("O"), now));
+            Assert.IsFalse(PackageUpdateService.IsVpmCacheFresh(now.AddMinutes(-31).ToString("O"), now));
+            Assert.IsFalse(PackageUpdateService.IsVpmCacheFresh("2026-12-30", now),
+                "Legacy yyyy-MM-dd entries must be treated as expired so same-day releases are detected");
+            Assert.IsFalse(PackageUpdateService.IsVpmCacheFresh(string.Empty, now));
+            Assert.IsFalse(PackageUpdateService.IsVpmCacheFresh("not-a-timestamp", now));
         }
 
         [Test]
-        public void CreateWebClient_UsesUtf8Encoding()
+        public void BuildCacheBustedUrl_AppendsQueryParamCleanly()
+        {
+            string plain = PackageUpdateService.BuildCacheBustedUrl("https://alisacat-s.github.io/unity-mcp/index.json");
+            StringAssert.StartsWith("https://alisacat-s.github.io/unity-mcp/index.json?_t=", plain);
+
+            string withQuery = PackageUpdateService.BuildCacheBustedUrl("https://alisacat-s.github.io/unity-mcp/index.json?foo=1");
+            StringAssert.StartsWith("https://alisacat-s.github.io/unity-mcp/index.json?foo=1&_t=", withQuery);
+
+            Assert.AreEqual("file:///tmp/index.json", PackageUpdateService.BuildCacheBustedUrl("file:///tmp/index.json"));
+        }
+
+        [Test]
+        public void CreateWebClient_UsesUtf8EncodingAndBypassesLocalCache()
         {
             var probe = new TestablePackageUpdateService();
             using var client = probe.CreateWebClientForTest();
             Assert.AreEqual(System.Text.Encoding.UTF8, client.Encoding);
+            Assert.IsNotNull(client.CachePolicy);
+            Assert.AreEqual(System.Net.Cache.RequestCacheLevel.BypassCache, client.CachePolicy.Level);
         }
     }
 

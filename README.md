@@ -37,10 +37,9 @@ This fork is based on [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-m
   - Native Unity Editor main toolbar control (positioned left of Undo History / Search / Layers / Layout) supporting both Chinese and English Unity Editor locales.
   - Displays live server & session status, real-time startup stages, one-click Start / Stop / Connect, and a dropdown menu (Open MCP Window, Restart Server, Check for Updates, Open Server Log).
   - Hover tooltip shows the **per-stage startup timing breakdown** (environment setup, cache check, download/install, server launch, readiness wait, session connect) after startup completes, along with current update check status.
-- **VPM Update Checks & Background Auto-Update**
-  - Non-blocking background update checks against the VPM listing (`index.json`) with a soft light-yellow highlight on the status bar when an update is available.
-  - For embedded VPM installations (`Packages/com.alisacat.unity-mcp-vrc`), automatically downloads the VPM package `.zip`, verifies its SHA-256 checksum, stages it safely, and pre-installs the matching Python server wheel into its new runtime cache directory while displaying `Updating…` (`正在更新…`) in the status bar.
-  - Once ready, switches the status bar to `Restart needed` (`等待重启`) with a `Restart Editor to Apply` menu action; applies the staged package atomically on Unity exit while keeping `Packages/vpm-manifest.json` in sync (never interrupts active editing or Play Mode).
+- **VPM Update Notifications (Read-Only)**
+  - Non-blocking background update checks against the VPM listing (`index.json`) on each Unity Editor launch and periodically (30-minute cache TTL) without ever downloading or modifying project files inside Unity.
+  - Highlights the front segment of the toolbar status bar in soft light-yellow with an update badge when a newer version is available, and shows the new version in the hover tooltip prompting you to update safely via VCC or ALCOM.
 - **Non-Blocking Editor Window UX**
   - Lazy tab creation in `MCPForUnityEditorWindow` (builds only the active tab on open), deferred manual command/configuration snippet generation when foldouts are collapsed, and asynchronous TCP reachability & `uvx` validation so the Unity main thread never stalls.
 
