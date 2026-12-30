@@ -472,9 +472,8 @@ namespace MCPForUnity.Editor.Windows
         private static VisualElement _actionSegment;
         private static Label _actionLabel;
         private static VisualElement _menuSegment;
+        private static Image _menuArrowImage;
         private static Label _menuArrow;
-        private static VisualElement _divider1;
-        private static VisualElement _divider2;
 
         private static bool _statusHovered;
         private static bool _statusPressed;
@@ -685,6 +684,11 @@ namespace MCPForUnity.Editor.Windows
             _hasAppliedVisuals = false;
             _lastRenderedKey = null;
 
+            // IMPORTANT: Never set Overflow.Hidden with border-radius inside UnityEditor.Toolbar.
+            // Unity's main Toolbar GUIView is created with depthBufferBits == 0 (no stencil buffer),
+            // so UIElements rounded stencil clipping draws a solid white mask quad over the widget.
+            // Mirror Unity's native Play/Pause/Step button strip instead: keep Overflow.Visible
+            // throughout and place borders and outer corner radii directly on the three segments.
             _rootContainer = new VisualElement { name = ToolbarRootName };
             _rootContainer.style.flexDirection = FlexDirection.Row;
             _rootContainer.style.alignItems = Align.Stretch;
@@ -693,9 +697,7 @@ namespace MCPForUnity.Editor.Windows
             _rootContainer.style.marginLeft = 4;
             _rootContainer.style.marginRight = 6;
             _rootContainer.style.flexShrink = 0;
-            _rootContainer.style.overflow = Overflow.Hidden;
-            SetBorderRadius(_rootContainer, 3, 3, 3, 3);
-            SetBorderWidth(_rootContainer, 1);
+            _rootContainer.style.overflow = Overflow.Visible;
 
             // Segment 1: Status indicator + label (+ subtle update arrow) -> opens MCP main window
             _statusSegment = new VisualElement { name = "mcp-toolbar-status-segment" };
@@ -704,7 +706,9 @@ namespace MCPForUnity.Editor.Windows
             _statusSegment.style.paddingLeft = 7;
             _statusSegment.style.paddingRight = 7;
             _statusSegment.style.flexShrink = 0;
+            _statusSegment.style.overflow = Overflow.Visible;
             SetBorderRadius(_statusSegment, 2, 0, 0, 2);
+            SetBorderWidths(_statusSegment, top: 1, right: 0, bottom: 1, left: 1);
 
             _statusDot = new VisualElement { name = "mcp-toolbar-status-dot" };
             _statusDot.style.width = 7;
@@ -712,24 +716,33 @@ namespace MCPForUnity.Editor.Windows
             SetBorderRadius(_statusDot, 4, 4, 4, 4);
             _statusDot.style.marginRight = 5;
             _statusDot.style.flexShrink = 0;
+            _statusDot.style.overflow = Overflow.Visible;
             _statusSegment.Add(_statusDot);
 
             _statusLabel = new Label("MCP");
-            _statusLabel.style.fontSize = 11;
+            _statusLabel.style.fontSize = 12;
             _statusLabel.style.unityTextAlign = TextAnchor.MiddleLeft;
             _statusLabel.style.whiteSpace = WhiteSpace.NoWrap;
+            _statusLabel.style.marginTop = 0;
+            _statusLabel.style.marginBottom = 0;
             _statusLabel.style.marginLeft = 0;
             _statusLabel.style.marginRight = 0;
+            _statusLabel.style.paddingTop = 0;
+            _statusLabel.style.paddingBottom = 0;
             _statusLabel.style.paddingLeft = 0;
             _statusLabel.style.paddingRight = 0;
             _statusSegment.Add(_statusLabel);
 
             _updateBadge = new Label("↑");
-            _updateBadge.style.fontSize = 10;
+            _updateBadge.style.fontSize = 11;
             _updateBadge.style.unityFontStyleAndWeight = FontStyle.Bold;
             _updateBadge.style.unityTextAlign = TextAnchor.MiddleCenter;
+            _updateBadge.style.marginTop = 0;
+            _updateBadge.style.marginBottom = 0;
             _updateBadge.style.marginLeft = 4;
             _updateBadge.style.marginRight = 0;
+            _updateBadge.style.paddingTop = 0;
+            _updateBadge.style.paddingBottom = 0;
             _updateBadge.style.paddingLeft = 0;
             _updateBadge.style.paddingRight = 0;
             _updateBadge.style.display = DisplayStyle.None;
@@ -744,8 +757,6 @@ namespace MCPForUnity.Editor.Windows
                 OnStatusSegmentClicked,
                 OnMenuSegmentClicked);
 
-            _divider1 = CreateDivider();
-
             // Segment 2: Quick one-click Start / Stop / Connect button
             _actionSegment = new VisualElement { name = "mcp-toolbar-action-segment" };
             _actionSegment.style.flexDirection = FlexDirection.Row;
@@ -753,15 +764,22 @@ namespace MCPForUnity.Editor.Windows
             _actionSegment.style.justifyContent = Justify.Center;
             _actionSegment.style.paddingLeft = 7;
             _actionSegment.style.paddingRight = 7;
-            _actionSegment.style.minWidth = 36;
+            _actionSegment.style.minWidth = 38;
             _actionSegment.style.flexShrink = 0;
+            _actionSegment.style.overflow = Overflow.Visible;
+            SetBorderRadius(_actionSegment, 0, 0, 0, 0);
+            SetBorderWidths(_actionSegment, top: 1, right: 0, bottom: 1, left: 1);
 
             _actionLabel = new Label("Start");
-            _actionLabel.style.fontSize = 11;
+            _actionLabel.style.fontSize = 12;
             _actionLabel.style.unityTextAlign = TextAnchor.MiddleCenter;
             _actionLabel.style.whiteSpace = WhiteSpace.NoWrap;
+            _actionLabel.style.marginTop = 0;
+            _actionLabel.style.marginBottom = 0;
             _actionLabel.style.marginLeft = 0;
             _actionLabel.style.marginRight = 0;
+            _actionLabel.style.paddingTop = 0;
+            _actionLabel.style.paddingBottom = 0;
             _actionLabel.style.paddingLeft = 0;
             _actionLabel.style.paddingRight = 0;
             _actionSegment.Add(_actionLabel);
@@ -775,24 +793,35 @@ namespace MCPForUnity.Editor.Windows
                 OnActionSegmentClicked,
                 OnMenuSegmentClicked);
 
-            _divider2 = CreateDivider();
-
             // Segment 3: Compact dropdown arrow button (matches Layers / Layout dropdowns)
             _menuSegment = new VisualElement { name = "mcp-toolbar-menu-segment" };
             _menuSegment.style.flexDirection = FlexDirection.Row;
             _menuSegment.style.alignItems = Align.Center;
             _menuSegment.style.justifyContent = Justify.Center;
-            _menuSegment.style.width = 16;
+            _menuSegment.style.width = 18;
             _menuSegment.style.flexShrink = 0;
+            _menuSegment.style.overflow = Overflow.Visible;
             SetBorderRadius(_menuSegment, 0, 2, 2, 0);
+            SetBorderWidths(_menuSegment, top: 1, right: 1, bottom: 1, left: 1);
+
+            _menuArrowImage = new Image { name = "mcp-toolbar-menu-arrow-icon", scaleMode = ScaleMode.ScaleToFit };
+            _menuArrowImage.style.width = 12;
+            _menuArrowImage.style.height = 12;
+            _menuArrowImage.style.flexShrink = 0;
+            _menuSegment.Add(_menuArrowImage);
 
             _menuArrow = new Label("▾");
             _menuArrow.style.fontSize = 10;
             _menuArrow.style.unityTextAlign = TextAnchor.MiddleCenter;
+            _menuArrow.style.marginTop = 0;
+            _menuArrow.style.marginBottom = 0;
             _menuArrow.style.marginLeft = 0;
             _menuArrow.style.marginRight = 0;
+            _menuArrow.style.paddingTop = 0;
+            _menuArrow.style.paddingBottom = 0;
             _menuArrow.style.paddingLeft = 0;
             _menuArrow.style.paddingRight = 0;
+            _menuArrow.style.display = DisplayStyle.None;
             _menuSegment.Add(_menuArrow);
 
             BindSegmentPointerEvents(
@@ -805,18 +834,8 @@ namespace MCPForUnity.Editor.Windows
                 OnMenuSegmentClicked);
 
             _rootContainer.Add(_statusSegment);
-            _rootContainer.Add(_divider1);
             _rootContainer.Add(_actionSegment);
-            _rootContainer.Add(_divider2);
             _rootContainer.Add(_menuSegment);
-        }
-
-        private static VisualElement CreateDivider()
-        {
-            var divider = new VisualElement();
-            divider.style.width = 1;
-            divider.style.flexShrink = 0;
-            return divider;
         }
 
         private static void BindSegmentPointerEvents(
@@ -1182,7 +1201,6 @@ namespace MCPForUnity.Editor.Windows
 
             _actionLabel.text = _currentModel.ActionText;
             _actionSegment.tooltip = _currentModel.ActionTooltip;
-            _actionSegment.SetEnabled(_currentModel.ActionEnabled);
 
             _menuSegment.tooltip = zh ? "更多操作" : "More Actions";
 
@@ -1199,14 +1217,13 @@ namespace MCPForUnity.Editor.Windows
             bool dark = EditorGUIUtility.isProSkin;
             bool showUpdate = _currentModel.ShowUpdateHighlight;
 
-            // Native Unity 2022.3 toolbar button palette
-            Color baseBg = dark ? new Color(0.325f, 0.325f, 0.325f, 1f) : new Color(0.89f, 0.89f, 0.89f, 1f);
-            Color hoverBg = dark ? new Color(0.39f, 0.39f, 0.39f, 1f) : new Color(0.95f, 0.95f, 0.95f, 1f);
-            Color activeBg = dark ? new Color(0.25f, 0.25f, 0.25f, 1f) : new Color(0.79f, 0.79f, 0.79f, 1f);
-            Color borderColor = dark ? new Color(0.14f, 0.14f, 0.14f, 0.95f) : new Color(0.55f, 0.55f, 0.55f, 0.9f);
-            Color dividerColor = dark ? new Color(0.18f, 0.18f, 0.18f, 0.95f) : new Color(0.68f, 0.68f, 0.68f, 0.9f);
-            Color textColor = dark ? new Color(0.86f, 0.86f, 0.86f, 1f) : new Color(0.12f, 0.12f, 0.12f, 1f);
-            Color disabledText = dark ? new Color(0.56f, 0.56f, 0.56f, 1f) : new Color(0.50f, 0.50f, 0.50f, 1f);
+            // Match Unity 2022.3 native MainToolbar (--unity-colors-app_toolbar_button-*) palette
+            Color baseBg = dark ? new Color(0.220f, 0.220f, 0.220f, 1f) : new Color(0.875f, 0.875f, 0.875f, 1f);
+            Color hoverBg = dark ? new Color(0.259f, 0.259f, 0.259f, 1f) : new Color(0.925f, 0.925f, 0.925f, 1f);
+            Color activeBg = dark ? new Color(0.314f, 0.314f, 0.314f, 1f) : new Color(0.780f, 0.780f, 0.780f, 1f);
+            Color borderColor = dark ? new Color(0.098f, 0.098f, 0.098f, 1f) : new Color(0.541f, 0.541f, 0.541f, 1f);
+            Color textColor = dark ? new Color(0.769f, 0.769f, 0.769f, 1f) : new Color(0.035f, 0.035f, 0.035f, 1f);
+            Color disabledText = dark ? new Color(0.471f, 0.471f, 0.471f, 1f) : new Color(0.450f, 0.450f, 0.450f, 1f);
 
             // Soft pastel light-yellow upgrade prompt applied ONLY to the front status segment
             // so it reads clearly as an upgrade hint without changing the back action buttons.
@@ -1216,10 +1233,10 @@ namespace MCPForUnity.Editor.Windows
             Color updateText = new Color(0.14f, 0.11f, 0.02f, 1f);
             Color updateBadgeColor = new Color(0.42f, 0.29f, 0.0f, 1f);
 
-            // Keep outer container border native so the back segments blend seamlessly with Unity's toolbar.
-            SetBorderColor(_rootContainer, borderColor);
-            _divider1.style.backgroundColor = dividerColor;
-            _divider2.style.backgroundColor = dividerColor;
+            // Keep all segment borders native so the strip blends seamlessly with Unity's toolbar.
+            SetBorderColor(_statusSegment, borderColor);
+            SetBorderColor(_actionSegment, borderColor);
+            SetBorderColor(_menuSegment, borderColor);
 
             // Segment 1 (Front half: Status + Window / Update highlight)
             if (showUpdate)
@@ -1284,7 +1301,35 @@ namespace MCPForUnity.Editor.Windows
 
             // Segment 3 (Dropdown Arrow)
             _menuSegment.style.backgroundColor = _menuPressed ? activeBg : (_menuHovered ? hoverBg : baseBg);
-            _menuArrow.style.color = textColor;
+            Texture dropdownTex = TryGetDropdownIconTexture(dark);
+            if (_menuArrowImage != null && dropdownTex != null)
+            {
+                _menuArrowImage.image = dropdownTex;
+                _menuArrowImage.style.display = DisplayStyle.Flex;
+                _menuArrow.style.display = DisplayStyle.None;
+            }
+            else
+            {
+                if (_menuArrowImage != null)
+                {
+                    _menuArrowImage.style.display = DisplayStyle.None;
+                }
+                _menuArrow.style.display = DisplayStyle.Flex;
+                _menuArrow.style.color = textColor;
+            }
+        }
+
+        private static Texture TryGetDropdownIconTexture(bool dark)
+        {
+            try
+            {
+                var content = EditorGUIUtility.IconContent(dark ? "d_dropdown" : "dropdown");
+                return content?.image;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static void SetBorderRadius(VisualElement element, float tl, float tr, float br, float bl)
@@ -1297,10 +1342,15 @@ namespace MCPForUnity.Editor.Windows
 
         private static void SetBorderWidth(VisualElement element, float width)
         {
-            element.style.borderTopWidth = width;
-            element.style.borderRightWidth = width;
-            element.style.borderBottomWidth = width;
-            element.style.borderLeftWidth = width;
+            SetBorderWidths(element, width, width, width, width);
+        }
+
+        private static void SetBorderWidths(VisualElement element, float top, float right, float bottom, float left)
+        {
+            element.style.borderTopWidth = top;
+            element.style.borderRightWidth = right;
+            element.style.borderBottomWidth = bottom;
+            element.style.borderLeftWidth = left;
         }
 
         private static void SetBorderColor(VisualElement element, Color color)

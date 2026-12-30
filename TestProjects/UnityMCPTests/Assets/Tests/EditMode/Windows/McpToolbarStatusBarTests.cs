@@ -319,6 +319,33 @@ namespace MCPForUnityTests.Editor.Windows
         }
 
         [Test]
+        public void ToolbarWidget_AvoidsOverflowHiddenOnToolbarElements_ToPreventStencilWhiteOut()
+        {
+            // UnityEditor.Toolbar GUIView has depthBufferBits == 0 (no stencil buffer).
+            // Setting Overflow.Hidden together with border-radius triggers stencil masking,
+            // rendering the entire widget as a solid white rectangle in Unity 2022.3.
+            var root = McpToolbarStatusBar.BuildToolbarWidgetForTests();
+            Assert.IsNotNull(root);
+
+            void AssertNoOverflowHidden(VisualElement element)
+            {
+                if (element.style.overflow.keyword == StyleKeyword.Undefined)
+                {
+                    Assert.AreNotEqual(
+                        Overflow.Hidden,
+                        element.style.overflow.value,
+                        $"Toolbar element '{element.name}' ({element.GetType().Name}) must not use Overflow.Hidden inside UnityEditor.Toolbar");
+                }
+                foreach (var child in element.Children())
+                {
+                    AssertNoOverflowHidden(child);
+                }
+            }
+
+            AssertNoOverflowHidden(root);
+        }
+
+        [Test]
         public void EditorWindow_CreateGUI_LazilyInstantiatesNonActiveTabs()
         {
             string savedPanel = EditorPrefs.GetString(EditorPrefKeys.EditorWindowActivePanel, string.Empty);
