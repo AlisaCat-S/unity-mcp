@@ -67,6 +67,10 @@ namespace MCPForUnity.Editor.Services
             _terminalLauncher = terminalLauncher ?? new TerminalLauncher();
         }
 
+        /// <summary>False when a derived service or an injected builder makes its own command.</summary>
+        internal bool UsesDefaultCommand => GetType() == typeof(ServerManagementService)
+            && _commandBuilder.GetType() == typeof(ServerCommandBuilder);
+
         private string QuoteIfNeeded(string s)
         {
             return _commandBuilder.QuoteIfNeeded(s);
@@ -798,8 +802,11 @@ namespace MCPForUnity.Editor.Services
         }
 
         public bool IsLocalHttpServerReachable()
+            => IsLocalHttpServerReachable(HttpEndpointUtility.GetLocalBaseUrl());
+
+        internal static bool IsLocalHttpServerReachable(string httpUrl)
         {
-            if (!TryGetLocalProbeTarget(out string host, out int port))
+            if (!TryGetLocalProbeTarget(httpUrl, out string host, out int port))
             {
                 return false;
             }
@@ -817,7 +824,7 @@ namespace MCPForUnity.Editor.Services
         /// </summary>
         internal Task<bool> IsLocalHttpServerReachableAsync(int timeoutMs = 250)
         {
-            if (!TryGetLocalProbeTarget(out string host, out int port))
+            if (!TryGetLocalProbeTarget(HttpEndpointUtility.GetLocalBaseUrl(), out string host, out int port))
             {
                 return Task.FromResult(false);
             }
@@ -825,13 +832,12 @@ namespace MCPForUnity.Editor.Services
             return Task.Run(() => TryConnectToLocalPortAsync(host, port, timeoutMs));
         }
 
-        private static bool TryGetLocalProbeTarget(out string host, out int port)
+        private static bool TryGetLocalProbeTarget(string httpUrl, out string host, out int port)
         {
             host = null;
             port = 0;
             try
             {
-                string httpUrl = HttpEndpointUtility.GetLocalBaseUrl();
                 if (!IsLocalUrl(httpUrl))
                 {
                     return false;

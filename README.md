@@ -24,7 +24,7 @@
 
 ## Fork Changes (`AlisaCat-S/unity-mcp`)
 
-This fork is based on [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-mcp) and focuses on VRChat / VPM (ALCOM & VCC) distribution, faster local server startup, and a non-blocking Unity Editor toolbar workflow:
+This fork is based on [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-mcp) (**Current upstream baseline: `v10.4.1`**) and focuses on VRChat / VPM (ALCOM & VCC) distribution, faster local server startup, and a non-blocking Unity Editor toolbar workflow:
 
 - **ALCOM / VCC (VPM) Packaging & Automated Releases**
   - Distributed as VPM package `com.alisacat.unity-mcp-vrc` via GitHub Pages listing: `https://alisacat-s.github.io/unity-mcp/index.json`
@@ -50,11 +50,11 @@ This fork is based on [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-m
 <details>
 <summary><strong>Recent Updates</strong></summary>
 
+* **[v10.4.1](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.4.1)** (2026-12-30)
+* **[v10.4.0](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.4.0)** (2026-12-27)
 * **[v10.3.0](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.3.0)** (2026-10-04)
 * **[v10.2.0](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.2.0)** (2026-09-01)
 * **[v10.1.2](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.1.2)** (2026-08-02)
-* **[v10.1.0](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.1.0)** (2026-07-13)
-* **[v10.0.2](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.0.2)** (2026-07-13)
 
 Full history: [Release Notes](https://coplaydev.github.io/unity-mcp/releases).
 
@@ -77,7 +77,7 @@ Control the Unity Editor in natural language from any MCP client — create scen
 
 1. **Install**
    - **VPM (ALCOM / VCC — Recommended for VRChat projects):** Add repository `https://alisacat-s.github.io/unity-mcp/index.json` (or open the [VPM listing page](https://alisacat-s.github.io/unity-mcp/)) and install **MCP for Unity (VRC)** (`com.alisacat.unity-mcp-vrc`).
-   - **Unity Package Manager (Git URL):** `https://github.com/AlisaCat-S/unity-mcp.git?path=/MCPForUnity#main` &nbsp;_(or upstream: `https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#main`)_
+   - **Unity Package Manager (Git URL):** `https://github.com/AlisaCat-S/unity-mcp.git?path=/MCPForUnity#main` &nbsp;_(or upstream: `https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#main`, replace `#main` with `#v10.4.1` to pin a release, or use `openupm add com.coplaydev.unity-mcp`)_
 2. **Configure** — `Window → MCP for Unity → Configure All Detected Clients`, or click **Start** directly on the Unity main toolbar status bar.
 3. **Prompt** — *"Create a cube at the origin and add a Rigidbody."* The cube appears in seconds.
 

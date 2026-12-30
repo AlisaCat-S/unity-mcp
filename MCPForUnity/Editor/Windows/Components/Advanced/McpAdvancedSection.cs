@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Threading.Tasks;
 using MCPForUnity.Editor.Constants;
 using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Editor.Services;
@@ -45,7 +44,8 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
         private VisualElement healthIndicator;
         private Label healthStatus;
         private Button testConnectionButton;
-        private int uvxValidationGeneration;
+
+        private EditorAsyncRefresh<WindowRefreshContext> pathRefresh;
 
         // Events
         public event Action OnGitUrlChanged;
@@ -329,140 +329,54 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
 
         public void UpdatePathOverrides()
         {
-            var pathService = MCPServiceLocator.Paths;
+            // Displaying preferences must not invoke their save/configuration callbacks.
+            gitUrlOverride.SetValueWithoutNotify(EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, ""));
+            autoStartOnLoadToggle?.SetValueWithoutNotify(EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false));
+            debugLogsToggle.SetValueWithoutNotify(EditorPrefs.GetBool(EditorPrefKeys.DebugLogs, false));
+            logRecordToggle?.SetValueWithoutNotify(McpLogRecord.IsEnabled);
+            devModeForceRefreshToggle.SetValueWithoutNotify(EditorPrefs.GetBool(EditorPrefKeys.DevModeForceServerRefresh, false));
+            allowLanHttpBindToggle?.SetValueWithoutNotify(EditorPrefs.GetBool(EditorPrefKeys.AllowLanHttpBind, false));
+            allowInsecureRemoteHttpToggle?.SetValueWithoutNotify(EditorPrefs.GetBool(EditorPrefKeys.AllowInsecureRemoteHttp, false));
 
-            bool hasOverride = pathService.HasUvxPathOverride;
-            string overridePath = hasOverride
-                ? EditorPrefs.GetString(EditorPrefKeys.UvxPathOverride, string.Empty)
-                : string.Empty;
+            var context = WindowRefreshContext.Capture();
+            pathRefresh ??= new EditorAsyncRefresh<WindowRefreshContext>(Root, 30);
+            pathRefresh.Request(context.Key, context.Resolve, (result, _) => ApplyPathRefresh(result), () => context.IsCurrent,
+                onFailure: _ => ShowUvxPath("The uvx path could not be checked", "invalid"), onOutdated: UpdatePathOverrides);
+        }
 
+        private void ApplyPathRefresh(WindowRefreshContext context)
+        {
+            var paths = context.Paths;
+            string display = !paths.HasOverride ? "uvx (uses PATH)" : paths.HasFallback
+                ? $"Invalid override path: {paths.OverridePath} (fallback to uvx path) {paths.UvxPath}"
+                : !string.IsNullOrEmpty(paths.UvxPath) ? paths.UvxPath
+                : $"Invalid override path: {paths.OverridePath}, no uv found";
+            ShowUvxPath(display, paths.HasFallback ? "warning" : paths.UvxValid ? "valid" : "invalid");
+
+            var deployment = MCPServiceLocator.Deployment;
+            if (deployment.GetType() == typeof(PackageDeploymentService))
+                ShowDeployment(context.DeploySource, context.DeployTarget, context.HasBackup, context.BackupPath);
+            else
+                ShowDeployment(deployment.GetStoredSourcePath(), deployment.GetTargetDisplayPath(),
+                    deployment.HasBackup(), deployment.GetLastBackupPath());
+        }
+
+        private void ShowUvxPath(string text, string status)
+        {
+            uvxPathOverride.SetValueWithoutNotify(text);
             uvxPathStatus.RemoveFromClassList("valid");
             uvxPathStatus.RemoveFromClassList("invalid");
             uvxPathStatus.RemoveFromClassList("warning");
-
-            if (hasOverride)
-            {
-                uvxPathOverride.value = overridePath;
-                // Validate override and resolve any fallback off the main thread so switching
-                // to Advanced never stalls on `uvx --version`.
-                ValidateUvxOverrideAsync(pathService, overridePath);
-            }
-            else
-            {
-                uvxPathOverride.value = "uvx (uses PATH)";
-                string systemUvxPath = pathService.GetUvxPath();
-                if (!string.IsNullOrEmpty(systemUvxPath))
-                {
-                    ValidateUvxStatusAsync(pathService, systemUvxPath);
-                }
-                else
-                {
-                    uvxPathStatus.AddToClassList("invalid");
-                }
-            }
-
-            gitUrlOverride.value = EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, "");
-            if (autoStartOnLoadToggle != null)
-                autoStartOnLoadToggle.value = EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false);
-            debugLogsToggle.value = EditorPrefs.GetBool(EditorPrefKeys.DebugLogs, false);
-            if (logRecordToggle != null)
-                logRecordToggle.value = McpLogRecord.IsEnabled;
-            devModeForceRefreshToggle.value = EditorPrefs.GetBool(EditorPrefKeys.DevModeForceServerRefresh, false);
-            if (allowLanHttpBindToggle != null)
-            {
-                allowLanHttpBindToggle.value = EditorPrefs.GetBool(EditorPrefKeys.AllowLanHttpBind, false);
-            }
-            if (allowInsecureRemoteHttpToggle != null)
-            {
-                allowInsecureRemoteHttpToggle.value = EditorPrefs.GetBool(EditorPrefKeys.AllowInsecureRemoteHttp, false);
-            }
-            UpdateDeploymentSection();
+            uvxPathStatus.AddToClassList(status);
         }
 
-        private void ValidateUvxOverrideAsync(IPathResolverService pathService, string overridePath)
+        private void ShowDeployment(string source, string target, bool hasBackup, string backup)
         {
-            McpServerStatusService.EnsureMainThreadDispatchInitialized();
-            int generation = ++uvxValidationGeneration;
-            Task.Run(() =>
-            {
-                try
-                {
-                    bool valid = !string.IsNullOrEmpty(overridePath)
-                        && pathService.TryValidateUvxExecutable(overridePath, out _);
-                    return valid;
-                }
-                catch
-                {
-                    return false;
-                }
-            }).ContinueWith(t =>
-            {
-                bool valid = t.Status == TaskStatus.RanToCompletion && t.Result;
-                McpServerStatusService.PostToMainThread(() =>
-                {
-                    if (generation != uvxValidationGeneration || uvxPathStatus == null || uvxPathOverride == null)
-                    {
-                        return;
-                    }
-
-                    uvxPathStatus.RemoveFromClassList("valid");
-                    uvxPathStatus.RemoveFromClassList("invalid");
-                    uvxPathStatus.RemoveFromClassList("warning");
-
-                    if (valid)
-                    {
-                        uvxPathOverride.value = overridePath;
-                        uvxPathStatus.AddToClassList("valid");
-                        return;
-                    }
-
-                    // Override is invalid — query fallback path (TryValidateUvxExecutable result is cached).
-                    string fallbackPath = pathService.GetUvxPath();
-                    if (pathService.HasUvxPathFallback && !string.IsNullOrEmpty(fallbackPath))
-                    {
-                        uvxPathOverride.value = $"Invalid override path: {overridePath} (fallback to uvx path) {fallbackPath}";
-                        uvxPathStatus.AddToClassList("warning");
-                    }
-                    else
-                    {
-                        uvxPathOverride.value = $"Invalid override path: {overridePath}, no uv found";
-                        uvxPathStatus.AddToClassList("invalid");
-                    }
-                });
-            }, TaskScheduler.Default);
-        }
-
-        private void ValidateUvxStatusAsync(IPathResolverService pathService, string candidatePath)
-        {
-            McpServerStatusService.EnsureMainThreadDispatchInitialized();
-            int generation = ++uvxValidationGeneration;
-            Task.Run(() =>
-            {
-                try
-                {
-                    return !string.IsNullOrEmpty(candidatePath)
-                        && pathService.TryValidateUvxExecutable(candidatePath, out _);
-                }
-                catch
-                {
-                    return false;
-                }
-            }).ContinueWith(t =>
-            {
-                bool valid = t.Status == TaskStatus.RanToCompletion && t.Result;
-                McpServerStatusService.PostToMainThread(() =>
-                {
-                    if (generation != uvxValidationGeneration || uvxPathStatus == null)
-                    {
-                        return;
-                    }
-
-                    uvxPathStatus.RemoveFromClassList("valid");
-                    uvxPathStatus.RemoveFromClassList("invalid");
-                    uvxPathStatus.RemoveFromClassList("warning");
-                    uvxPathStatus.AddToClassList(valid ? "valid" : "invalid");
-                });
-            }, TaskScheduler.Default);
+            deploySourcePath.SetValueWithoutNotify(source ?? string.Empty);
+            deployTargetLabel.text = $"Target: {target}";
+            // Use forward slashes to avoid backslash escape sequence issues in UI text
+            deployBackupLabel.text = hasBackup ? $"Last backup: {backup?.Replace('\\', '/')}" : "Last backup: none";
+            deployRestoreButton?.SetEnabled(hasBackup);
         }
 
         private void OnBrowseUvxClicked()
@@ -557,25 +471,7 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
 
         private void UpdateDeploymentSection()
         {
-            var deployService = MCPServiceLocator.Deployment;
-
-            string sourcePath = deployService.GetStoredSourcePath();
-            deploySourcePath.value = sourcePath ?? string.Empty;
-
-            deployTargetLabel.text = $"Target: {deployService.GetTargetDisplayPath()}";
-
-            string backupPath = deployService.GetLastBackupPath();
-            if (deployService.HasBackup())
-            {
-                // Use forward slashes to avoid backslash escape sequence issues in UI text
-                deployBackupLabel.text = $"Last backup: {backupPath?.Replace('\\', '/')}";
-            }
-            else
-            {
-                deployBackupLabel.text = "Last backup: none";
-            }
-
-            deployRestoreButton?.SetEnabled(deployService.HasBackup());
+            UpdatePathOverrides();
         }
 
         private void OnBrowseScreenshotsFolderClicked()

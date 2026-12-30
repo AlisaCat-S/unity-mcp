@@ -682,6 +682,49 @@ namespace MCPForUnity.Editor.Services
         }
 
         /// <summary>
+        /// Records a freshly observed local HTTP server reachability sample produced by another
+        /// main-thread component (such as McpConnectionSection's async refresh) so the toolbar
+        /// stays in sync without issuing a redundant socket probe.
+        /// </summary>
+        internal static void NotifyObservedLocalReachability(bool reachable)
+        {
+            if (!IsHttpLocalMode())
+            {
+                return;
+            }
+
+            _lastReachabilityPollTime = EditorApplication.timeSinceStartup;
+            bool changed = !_hasReachabilitySample || _isLocalServerReachable != reachable;
+            _hasReachabilitySample = true;
+            _isLocalServerReachable = reachable;
+
+            if (EditorApplication.isCompiling || EditorApplication.isUpdating || IsOperationInProgress)
+            {
+                _consecutiveServerDownPolls = 0;
+            }
+            else
+            {
+                _consecutiveServerDownPolls = reachable ? 0 : _consecutiveServerDownPolls + 1;
+            }
+
+            if (reachable && (_lastErrorKind == ServerErrorKind.StartFailed || _lastErrorKind == ServerErrorKind.ServerNotReady))
+            {
+                ClearError();
+                changed = true;
+            }
+            else if (!reachable && _lastErrorKind == ServerErrorKind.StopFailed)
+            {
+                ClearError();
+                changed = true;
+            }
+
+            if (changed)
+            {
+                NotifyStateChanged();
+            }
+        }
+
+        /// <summary>
         /// Triggers a non-blocking background TCP reachability probe if the cached sample is stale.
         /// Never blocks the Unity main thread.
         /// </summary>
@@ -714,13 +757,19 @@ namespace MCPForUnity.Editor.Services
             _lastReachabilityPollTime = now;
 
             var server = MCPServiceLocator.Server;
-            Task<bool> probeTask = server is ServerManagementService concreteServer
-                ? concreteServer.IsLocalHttpServerReachableAsync(timeoutMs: 250)
-                : Task.Run(() =>
-                {
-                    try { return server.IsLocalHttpServerReachable(); }
-                    catch { return false; }
-                });
+            bool useConcreteAsync = server != null && server.GetType() == typeof(ServerManagementService);
+            if (!useConcreteAsync)
+            {
+                // Only the built-in probe is known to be safe on a worker thread.
+                bool syncReachable;
+                try { syncReachable = server != null && server.IsLocalHttpServerReachable(); }
+                catch { syncReachable = false; }
+                _reachabilityProbeInFlight = false;
+                ApplyReachabilitySample(syncReachable);
+                return;
+            }
+
+            Task<bool> probeTask = ((ServerManagementService)server).IsLocalHttpServerReachableAsync(timeoutMs: 250);
 
             probeTask.ContinueWith(t =>
             {
@@ -728,37 +777,42 @@ namespace MCPForUnity.Editor.Services
                 PostToMainThread(() =>
                 {
                     _reachabilityProbeInFlight = false;
-                    bool changed = !_hasReachabilitySample || _isLocalServerReachable != reachable;
-                    _hasReachabilitySample = true;
-                    _isLocalServerReachable = reachable;
-
-                    if (EditorApplication.isCompiling || EditorApplication.isUpdating)
-                    {
-                        _consecutiveServerDownPolls = 0;
-                    }
-                    else
-                    {
-                        _consecutiveServerDownPolls = reachable ? 0 : _consecutiveServerDownPolls + 1;
-                    }
-
-                    // Clear stale errors that no longer match observed server state.
-                    if (reachable && (_lastErrorKind == ServerErrorKind.StartFailed || _lastErrorKind == ServerErrorKind.ServerNotReady))
-                    {
-                        ClearError();
-                        changed = true;
-                    }
-                    else if (!reachable && _lastErrorKind == ServerErrorKind.StopFailed)
-                    {
-                        ClearError();
-                        changed = true;
-                    }
-
-                    if (changed)
-                    {
-                        NotifyStateChanged();
-                    }
+                    ApplyReachabilitySample(reachable);
                 });
             }, TaskScheduler.Default);
+        }
+
+        private static void ApplyReachabilitySample(bool reachable)
+        {
+            bool changed = !_hasReachabilitySample || _isLocalServerReachable != reachable;
+            _hasReachabilitySample = true;
+            _isLocalServerReachable = reachable;
+
+            if (EditorApplication.isCompiling || EditorApplication.isUpdating)
+            {
+                _consecutiveServerDownPolls = 0;
+            }
+            else
+            {
+                _consecutiveServerDownPolls = reachable ? 0 : _consecutiveServerDownPolls + 1;
+            }
+
+            // Clear stale errors that no longer match observed server state.
+            if (reachable && (_lastErrorKind == ServerErrorKind.StartFailed || _lastErrorKind == ServerErrorKind.ServerNotReady))
+            {
+                ClearError();
+                changed = true;
+            }
+            else if (!reachable && _lastErrorKind == ServerErrorKind.StopFailed)
+            {
+                ClearError();
+                changed = true;
+            }
+
+            if (changed)
+            {
+                NotifyStateChanged();
+            }
         }
 
         /// <summary>
@@ -1110,9 +1164,9 @@ namespace MCPForUnity.Editor.Services
                 {
                     // If the server had already exited externally before our background poll
                     // refreshed, clean up the orphaned bridge session instead of reporting an error.
-                    bool stillReachable = server is ServerManagementService concreteServer
-                        ? await concreteServer.IsLocalHttpServerReachableAsync(timeoutMs: 150)
-                        : server.IsLocalHttpServerReachable();
+                    bool stillReachable = server != null && server.GetType() == typeof(ServerManagementService)
+                        ? await ((ServerManagementService)server).IsLocalHttpServerReachableAsync(timeoutMs: 150)
+                        : server != null && server.IsLocalHttpServerReachable();
 
                     if (!stillReachable)
                     {

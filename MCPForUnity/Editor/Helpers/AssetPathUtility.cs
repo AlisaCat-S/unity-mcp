@@ -262,27 +262,23 @@ namespace MCPForUnity.Editor.Helpers
 
             // Custom server source declared in package.json (used by VPM fork builds to pin a matching wheel/git URL)
             string customServerSource = GetPackageJson()?["mcpServerPackageSource"]?.ToString();
-            if (!string.IsNullOrEmpty(customServerSource))
-            {
-                return customServerSource;
-            }
 
             // Default to PyPI package (avoids Windows long path issues with git clone)
-            string version = GetPackageVersion();
-            if (version == "unknown")
-            {
-                // Fall back to latest PyPI version so configs remain valid in test scenarios
-                return "mcpforunityserver";
-            }
+            return ResolveMcpServerPackageSource(null, GetPackageVersion(), customServerSource);
+        }
 
-            // Package.json uses semver prerelease tags (e.g., 9.4.5-beta.1) that are not valid
-            // PEP 440 pins for uvx. Use the beta prerelease range instead of a pinned prerelease.
-            if (IsSemVerPreRelease(version))
-            {
-                return "mcpforunityserver>=0.0.0a0";
-            }
+        /// <summary>Pure refresh variant: resolves a captured override without writing preferences.</summary>
+        internal static string ResolveMcpServerPackageSource(string sourceOverride, string version)
+            => ResolveMcpServerPackageSource(sourceOverride, version, null);
 
-            return $"mcpforunityserver=={version}";
+        /// <summary>Pure refresh variant: resolves a captured override or VPM custom server source without writing preferences.</summary>
+        internal static string ResolveMcpServerPackageSource(string sourceOverride, string version, string customServerSource)
+        {
+            if (!string.IsNullOrEmpty(sourceOverride)) return ResolveLocalServerPath(sourceOverride);
+            if (!string.IsNullOrEmpty(customServerSource)) return customServerSource;
+            if (string.IsNullOrEmpty(version) || version == "unknown") return "mcpforunityserver";
+            // SemVer prerelease tags are not valid PEP 440 pins. Allow prereleases via a range.
+            return IsSemVerPreRelease(version) ? "mcpforunityserver>=0.0.0a0" : $"mcpforunityserver=={version}";
         }
 
         /// <summary>
@@ -507,6 +503,35 @@ namespace MCPForUnity.Editor.Helpers
                 _offlineProbeInFlight = null;
                 _offlineProbeInFlightKey = null;
             }
+            WindowRefreshContext.InvalidateOfflineCache();
+        }
+
+        /// <summary>
+        /// Executes the lightweight offline cache check (`python -c "import sys"`) directly on a
+        /// worker thread without reading Unity main-thread state.
+        /// </summary>
+        internal static bool RunFastOfflineProbe(string uvxPath, string fromArgs)
+        {
+            if (string.IsNullOrEmpty(uvxPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                // Run a minimal Python no-op inside the resolved uvx environment instead of
+                // `mcp-for-unity --help`: the old probe imported the entire FastMCP/Starlette
+                // stack and routinely exceeded its 3s timeout, forcing online PyPI checks.
+                string probeArgs = string.IsNullOrEmpty(fromArgs)
+                    ? "--offline --from mcpforunityserver python -c \"import sys\""
+                    : $"--offline {fromArgs} python -c \"import sys\"";
+
+                return ExecPath.TryRun(uvxPath, probeArgs, null, out _, out _, timeoutMs: 4000);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>
@@ -618,22 +643,7 @@ namespace MCPForUnity.Editor.Helpers
 
         private static bool ExecuteOfflineProbe(string cacheKey, string uvxPath, string fromArgs)
         {
-            bool result = false;
-            try
-            {
-                // Run a minimal Python no-op inside the resolved uvx environment instead of
-                // `mcp-for-unity --help`: the old probe imported the entire FastMCP/Starlette
-                // stack and routinely exceeded its 3s timeout, forcing online PyPI checks.
-                string probeArgs = string.IsNullOrEmpty(fromArgs)
-                    ? "--offline --from mcpforunityserver python -c \"import sys\""
-                    : $"--offline {fromArgs} python -c \"import sys\"";
-
-                result = ExecPath.TryRun(uvxPath, probeArgs, null, out _, out _, timeoutMs: 4000);
-            }
-            catch
-            {
-                result = false;
-            }
+            bool result = RunFastOfflineProbe(uvxPath, fromArgs);
 
             lock (OfflineProbeLock)
             {
@@ -685,9 +695,11 @@ namespace MCPForUnity.Editor.Helpers
         /// <summary>
         /// Returns true if the server URL is a local path (file:// or absolute path).
         /// </summary>
-        public static bool IsLocalServerPath()
+        public static bool IsLocalServerPath() => IsLocalServerPath(GetMcpServerPackageSource());
+
+        /// <summary>Pure refresh variant for a captured package source.</summary>
+        internal static bool IsLocalServerPath(string fromUrl)
         {
-            string fromUrl = GetMcpServerPackageSource();
             if (string.IsNullOrEmpty(fromUrl))
                 return false;
 

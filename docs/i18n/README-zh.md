@@ -24,7 +24,7 @@
 
 ## 本分支改进内容（`AlisaCat-S/unity-mcp`）
 
-本分支基于上游 [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-mcp) 进行定制与优化，主要改动包括：
+本分支基于上游 [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-mcp)（**当前上游基线：`v10.4.1`**）进行定制与优化，主要改动包括：
 
 - **ALCOM / VCC（VPM）打包与自动发布**
   - 提供 VPM 包 `com.alisacat.unity-mcp-vrc` 与 GitHub Pages 仓库列表：`https://alisacat-s.github.io/unity-mcp/index.json`（支持一键添加到 ALCOM / VCC）。
@@ -49,11 +49,11 @@
 <details>
 <summary><strong>最近更新</strong></summary>
 
+* **[v10.4.1](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.4.1)**（2026-12-30）
+* **[v10.4.0](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.4.0)**（2026-12-27）
 * **[v10.3.0](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.3.0)**（2026-10-04）
 * **[v10.2.0](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.2.0)**（2026-09-01）
 * **[v10.1.2](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.1.2)**（2026-08-02）
-* **[v10.1.0](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.1.0)**（2026-07-13）
-* **[v10.0.2](https://github.com/CoplayDev/unity-mcp/releases/tag/v10.0.2)**（2026-07-13）
 
 完整更新历史见 [发布说明](https://coplaydev.github.io/unity-mcp/releases)。
 
@@ -75,7 +75,7 @@
 
 1. **安装**
    - **VPM（ALCOM / VCC，推荐用于 VRChat 项目）：** 添加仓库地址 `https://alisacat-s.github.io/unity-mcp/index.json`（或打开 [VPM 仓库页](https://alisacat-s.github.io/unity-mcp/)），安装 **MCP for Unity (VRC)**（`com.alisacat.unity-mcp-vrc`）。
-   - **Unity Package Manager（Git URL）：** `https://github.com/AlisaCat-S/unity-mcp.git?path=/MCPForUnity#main` &nbsp;_（上游版本：`https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#main`）_
+   - **Unity Package Manager（Git URL）：** `https://github.com/AlisaCat-S/unity-mcp.git?path=/MCPForUnity#main` &nbsp;_（上游版本：`https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#main`，如需固定到 `10.4.1` 可将 `#main` 换成 `#v10.4.1`，或使用 `openupm add com.coplaydev.unity-mcp`）_
 2. **配置客户端** —— `Window → MCP for Unity → Configure All Detected Clients`，一键搞定所有检测到的客户端；也可以直接在 Unity 顶部工具栏点击 **启动**。
 3. **发个提示试试** —— *"在原点放一个立方体，加个 Rigidbody。"* 立方体几秒就出现在场景里了。
 
