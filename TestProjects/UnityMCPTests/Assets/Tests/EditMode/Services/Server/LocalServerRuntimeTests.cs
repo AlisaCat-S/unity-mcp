@@ -121,6 +121,34 @@ namespace MCPForUnityTests.Editor.Services.Server
         }
 
         [Test]
+        public void PruneOldRuntimes_RetainsUpToMaxRetainedRuntimesInLruOrder()
+        {
+            int total = LocalServerRuntime.MaxRetainedRuntimes + 2;
+            var dirs = new string[total];
+            var baseUtc = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+            for (int i = 0; i < total; i++)
+            {
+                string source = $"mcpforunityserver==10.4.{i}";
+                string dir = LocalServerRuntime.GetRuntimeDirectory(source);
+                Directory.CreateDirectory(dir);
+                string ready = Path.Combine(dir, ".ready");
+                File.WriteAllText(ready, "{}");
+                File.SetLastWriteTimeUtc(ready, baseUtc.AddMinutes(i));
+                dirs[i] = dir;
+            }
+
+            LocalServerRuntime.PruneOldRuntimes(dirs[total - 1]);
+
+            Assert.GreaterOrEqual(LocalServerRuntime.MaxRetainedRuntimes, 5);
+            for (int i = 0; i < total; i++)
+            {
+                bool shouldExist = i >= total - LocalServerRuntime.MaxRetainedRuntimes;
+                Assert.AreEqual(shouldExist, Directory.Exists(dirs[i]), $"Unexpected state for runtime index {i}");
+            }
+        }
+
+        [Test]
         public void ResolveExecutablePath_FindsBareExecutableInExtraPathPrependWithSpaces()
         {
             string binDir = Path.Combine(_tempRoot, "my uv bin");

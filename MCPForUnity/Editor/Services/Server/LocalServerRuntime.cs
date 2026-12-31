@@ -30,7 +30,7 @@ namespace MCPForUnity.Editor.Services.Server
     {
         private const int ManifestSchemaVersion = 1;
         private const string ReadyFileName = ".ready";
-        private const int MaxRetainedRuntimes = 2;
+        internal const int MaxRetainedRuntimes = 6;
 
         private static readonly ConcurrentDictionary<string, Task<string>> InFlightPrep =
             new ConcurrentDictionary<string, Task<string>>(StringComparer.Ordinal);
@@ -575,7 +575,7 @@ namespace MCPForUnity.Editor.Services.Server
                 : (extraPathPrepend + Path.PathSeparator + currentPath);
         }
 
-        private static void PruneOldRuntimes(string keepRuntimeDir)
+        internal static void PruneOldRuntimes(string keepRuntimeDir)
         {
             try
             {
