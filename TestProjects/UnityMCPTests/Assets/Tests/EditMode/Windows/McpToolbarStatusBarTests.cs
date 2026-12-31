@@ -720,5 +720,28 @@ namespace MCPForUnityTests.Editor.Windows
             McpServerStatusService.DrainMainThreadQueue();
             Assert.AreEqual(100, counter);
         }
+
+        [Test]
+        public void GetAutoStartMenuLabels_LocalizesSubmenuCleanlyWithoutJargon()
+        {
+            var zh = McpToolbarStatusBarModel.GetAutoStartMenuLabels(zh: true);
+            Assert.AreEqual("随项目自动启动", zh.Root);
+            Assert.AreEqual("随项目自动启动/关闭", zh.Off);
+            Assert.AreEqual("随项目自动启动/本项目", zh.Project);
+            Assert.AreEqual("随项目自动启动/全局", zh.Global);
+
+            var en = McpToolbarStatusBarModel.GetAutoStartMenuLabels(zh: false);
+            Assert.AreEqual("Auto-Start with Project", en.Root);
+            Assert.AreEqual("Auto-Start with Project/Off", en.Off);
+            Assert.AreEqual("Auto-Start with Project/This Project", en.Project);
+            Assert.AreEqual("Auto-Start with Project/Global", en.Global);
+
+            foreach (string text in new[] { zh.Root, zh.Off, zh.Project, zh.Global, en.Root, en.Off, en.Project, en.Global })
+            {
+                StringAssert.DoesNotContain("EditorPrefs", text);
+                StringAssert.DoesNotContain("HTTP", text);
+                StringAssert.DoesNotContain("SessionState", text);
+            }
+        }
     }
 }

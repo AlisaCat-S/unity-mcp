@@ -253,7 +253,19 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
             {
                 autoStartOnLoadToggle.RegisterValueChangedCallback(evt =>
                 {
-                    EditorPrefs.SetBool(EditorPrefKeys.AutoStartOnLoad, evt.newValue);
+                    if (evt.newValue)
+                    {
+                        HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Global);
+                    }
+                    else
+                    {
+                        EditorPrefs.SetBool(EditorPrefKeys.AutoStartOnLoad, false);
+                        if (!HttpAutoStartHandler.IsAutoStartEnabled())
+                        {
+                            HttpAutoStartHandler.CancelPendingReconnect();
+                        }
+                        McpServerStatusService.NotifyStateChanged();
+                    }
                 });
             }
 
@@ -325,6 +337,11 @@ namespace MCPForUnity.Editor.Windows.Components.Advanced
             deployButton.clicked += OnDeployClicked;
             deployRestoreButton.clicked += OnRestoreBackupClicked;
             testConnectionButton.clicked += () => OnTestConnectionRequested?.Invoke();
+        }
+
+        public void SyncAutoStartToggle()
+        {
+            autoStartOnLoadToggle?.SetValueWithoutNotify(EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false));
         }
 
         public void UpdatePathOverrides()

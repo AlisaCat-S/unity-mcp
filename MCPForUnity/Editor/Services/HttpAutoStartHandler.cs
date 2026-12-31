@@ -9,9 +9,16 @@ using UnityEngine;
 
 namespace MCPForUnity.Editor.Services
 {
+    internal enum AutoStartMode
+    {
+        Off,
+        Project,
+        Global
+    }
+
     /// <summary>
     /// Automatically starts the HTTP MCP bridge on editor load when the user has opted in
-    /// via the "Auto-Start on Editor Load" toggle in Advanced Settings.
+    /// (per-project or globally) via the toolbar status bar menu or Advanced Settings.
     /// This complements HttpBridgeReloadHandler (which only resumes after domain reloads).
     /// </summary>
     [InitializeOnLoad]
@@ -28,6 +35,8 @@ namespace MCPForUnity.Editor.Services
         // Plain static, so every domain reload grants a fresh budget.
         private const int MaxServiceNotReadyRetries = 300;
         private static int _serviceNotReadyRetries;
+        private static bool _startupTickRegistered;
+        private static bool _editorLoadSettled;
 
         internal enum TickDecision
         {
@@ -36,6 +45,77 @@ namespace MCPForUnity.Editor.Services
             Skip,
             ShouldStart,
             ShouldReconnect,
+        }
+
+        internal static string GetProjectAutoStartPrefKey(string projectHashOverride = null)
+        {
+            string hash = !string.IsNullOrWhiteSpace(projectHashOverride)
+                ? projectHashOverride.Trim()
+                : ProjectIdentityUtility.GetProjectHash();
+            if (string.IsNullOrWhiteSpace(hash))
+            {
+                hash = "default";
+            }
+
+            return EditorPrefKeys.AutoStartOnLoadProjectPrefix + hash;
+        }
+
+        internal static AutoStartMode GetAutoStartMode(string projectHashOverride = null)
+        {
+            if (EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false))
+            {
+                return AutoStartMode.Global;
+            }
+
+            if (EditorPrefs.GetBool(GetProjectAutoStartPrefKey(projectHashOverride), false))
+            {
+                return AutoStartMode.Project;
+            }
+
+            return AutoStartMode.Off;
+        }
+
+        internal static bool IsAutoStartEnabled(string projectHashOverride = null)
+            => GetAutoStartMode(projectHashOverride) != AutoStartMode.Off;
+
+        internal static void SetAutoStartMode(
+            AutoStartMode mode,
+            string projectHashOverride = null,
+            bool markCurrentSessionHandled = true)
+        {
+            string projectKey = GetProjectAutoStartPrefKey(projectHashOverride);
+
+            switch (mode)
+            {
+                case AutoStartMode.Off:
+                    EditorPrefs.SetBool(EditorPrefKeys.AutoStartOnLoad, false);
+                    EditorPrefs.DeleteKey(projectKey);
+                    CancelPendingReconnect();
+                    break;
+
+                case AutoStartMode.Project:
+                    EditorPrefs.SetBool(EditorPrefKeys.AutoStartOnLoad, false);
+                    EditorPrefs.SetBool(projectKey, true);
+                    break;
+
+                case AutoStartMode.Global:
+                    EditorPrefs.SetBool(EditorPrefKeys.AutoStartOnLoad, true);
+                    EditorPrefs.DeleteKey(projectKey);
+                    break;
+            }
+
+            // Enabling auto-start interactively during an already-open session should take
+            // effect on the next Unity launch rather than unexpectedly firing on a mid-session
+            // domain reload. Preserve an already-armed startup tick if the editor is still booting.
+            if (markCurrentSessionHandled
+                && mode != AutoStartMode.Off
+                && !_startupTickRegistered
+                && !SessionState.GetBool(ConnectPendingKey, false))
+            {
+                SessionState.SetBool(SessionInitKey, true);
+            }
+
+            McpServerStatusService.NotifyStateChanged();
         }
 
         static HttpAutoStartHandler()
@@ -49,11 +129,10 @@ namespace MCPForUnity.Editor.Services
             bool latched = SessionState.GetBool(SessionInitKey, false);
             bool connectPending = SessionState.GetBool(ConnectPendingKey, false);
 
-            // Cheap pre-check so the common case (auto-start off, nothing pending) costs one
-            // EditorPrefs read per domain load instead of an update subscription. The pref is
-            // re-read every domain load, so enabling it takes effect at the next reload.
-            if (!latched && !connectPending &&
-                !EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false))
+            // Cheap pre-check so the common case (auto-start off, nothing pending) costs a quick
+            // EditorPrefs check per domain load instead of an update subscription. The pref is
+            // re-read every domain load, so enabling it takes effect at the next launch/reload.
+            if (!latched && !connectPending && !IsAutoStartEnabled())
             {
                 return;
             }
@@ -66,9 +145,18 @@ namespace MCPForUnity.Editor.Services
 
             // Pending EditorApplication.delayCall/update delegates are wiped by domain reloads,
             // so the deferred work must NOT latch up front — latching eagerly killed auto-start
-            // for the whole session whenever startup included a compile (#1229). An update tick
-            // is reload-safe because this ctor re-arms it on every domain load.
+            // for the whole session whenever startup included a compile (#1229). Waiting for one
+            // delayCall pass ensures initial [InitializeOnLoad] scripts and editor layouts have
+            // finished settling before launching MCP, while staying reload-safe via this ctor.
+            _startupTickRegistered = true;
+            _editorLoadSettled = false;
+            EditorApplication.delayCall += MarkEditorLoadSettled;
             EditorApplication.update += WaitForEditorReady;
+        }
+
+        private static void MarkEditorLoadSettled()
+        {
+            _editorLoadSettled = true;
         }
 
         /// <summary>
@@ -79,13 +167,15 @@ namespace MCPForUnity.Editor.Services
 
         private static void WaitForEditorReady()
         {
-            switch (TickCore(HttpBridgeReloadHandler.IsEditorBusy()))
+            bool editorBusy = !_editorLoadSettled || HttpBridgeReloadHandler.IsEditorBusy();
+            switch (TickCore(editorBusy))
             {
                 case TickDecision.DeferBusy:
                 case TickDecision.DeferToResume:
                     return; // stay registered, try again next tick
 
                 case TickDecision.Skip:
+                    _startupTickRegistered = false;
                     EditorApplication.update -= WaitForEditorReady;
                     return;
 
@@ -96,6 +186,7 @@ namespace MCPForUnity.Editor.Services
                         return;
                     }
                     SessionState.SetBool(SessionInitKey, true);
+                    _startupTickRegistered = false;
                     EditorApplication.update -= WaitForEditorReady;
                     return;
 
@@ -105,6 +196,7 @@ namespace MCPForUnity.Editor.Services
                         DeferOrGiveUp();
                         return;
                     }
+                    _startupTickRegistered = false;
                     EditorApplication.update -= WaitForEditorReady;
                     return;
             }
@@ -116,6 +208,7 @@ namespace MCPForUnity.Editor.Services
         private static void DeferOrGiveUp()
         {
             if (++_serviceNotReadyRetries < MaxServiceNotReadyRetries) return;
+            _startupTickRegistered = false;
             EditorApplication.update -= WaitForEditorReady;
             McpLog.Warn("[HTTP Auto-Start] Editor services unavailable; giving up until the next domain reload");
         }
@@ -125,7 +218,7 @@ namespace MCPForUnity.Editor.Services
         /// without spawning servers. Never writes the session latch — the caller latches only
         /// after the start work actually dispatches.
         /// </summary>
-        internal static TickDecision TickCore(bool editorBusy)
+        internal static TickDecision TickCore(bool editorBusy, string projectHashOverride = null)
         {
             if (editorBusy) return TickDecision.DeferBusy;
 
@@ -137,7 +230,7 @@ namespace MCPForUnity.Editor.Services
                 // Only check lightweight EditorPrefs here — heavier services are touched in
                 // TryBeginAutoStart once the editor is idle. No latch when disabled: the pref
                 // is re-read on the next domain load.
-                if (!EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false)) return TickDecision.Skip;
+                if (!IsAutoStartEnabled(projectHashOverride)) return TickDecision.Skip;
             }
 
             // A pending reload-resume owns bridge revival — checked only when we would
@@ -181,7 +274,7 @@ namespace MCPForUnity.Editor.Services
             bool proceed;
             try
             {
-                proceed = EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false)
+                proceed = IsAutoStartEnabled()
                     && EditorConfigurationCache.Instance.UseHttpTransport
                     && !MCPServiceLocator.TransportManager.IsRunning(TransportMode.Http);
             }
@@ -308,7 +401,7 @@ namespace MCPForUnity.Editor.Services
                     // Manual stop, transport change or URL change cancels any pending launch.
                     if (!SessionState.GetBool(ConnectPendingKey, false)) return;
                     if (HttpEndpointUtility.IsRemoteScope() || HttpEndpointUtility.GetLocalBaseUrl() != url) return;
-                    if (!EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false)) return;
+                    if (!IsAutoStartEnabled()) return;
                     if (!EditorConfigurationCache.Instance.UseHttpTransport) return;
                     if (MCPServiceLocator.TransportManager.IsRunning(TransportMode.Http))
                     {
@@ -417,17 +510,48 @@ namespace MCPForUnity.Editor.Services
         /// </summary>
         private static async Task ConnectBridgeAsync()
         {
+            if (McpServerStatusService.IsOperationInProgress)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(EditorPrefs.GetString(EditorPrefKeys.ApiKey, string.Empty)))
+            {
+                McpLog.Debug("[HTTP Auto-Start] Remote HTTP skipped: API key not configured");
+                return;
+            }
+
+            if (!HttpEndpointUtility.IsCurrentRemoteUrlAllowed(out string policyError))
+            {
+                McpLog.Debug($"[HTTP Auto-Start] Remote URL blocked by security policy: {policyError}");
+                return;
+            }
+
             string url = HttpEndpointUtility.GetRemoteBaseUrl();
             McpLog.Info($"Connecting to {url}…");
-            bool started = await MCPServiceLocator.Bridge.StartAsync();
-            if (started)
+            McpServerStatusService.BeginExternalOperation(ServerOperationPhase.ConnectingSession);
+
+            bool started = false;
+            try
             {
-                McpLog.Info("Connected");
-                MCPForUnityEditorWindow.RequestHealthVerification();
+                started = await MCPServiceLocator.Bridge.StartAsync();
+                if (started)
+                {
+                    McpLog.Info("Connected");
+                    MCPForUnityEditorWindow.RequestHealthVerification();
+                }
+                else
+                {
+                    McpLog.Warn("Connection failed: could not connect to remote HTTP server");
+                }
             }
-            else
+            finally
             {
-                McpLog.Warn("Connection failed: could not connect to remote HTTP server");
+                McpServerStatusService.EndExternalOperation(
+                    serverReachable: false,
+                    errorKind: started ? ServerErrorKind.None : ServerErrorKind.ConnectFailed,
+                    errorMessage: started ? null : "Could not connect to remote HTTP server",
+                    startupSucceeded: started);
             }
         }
     }

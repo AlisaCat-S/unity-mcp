@@ -24,6 +24,8 @@ namespace MCPForUnityTests.Editor.Services
         private bool _savedConnectPending;
         private bool _savedResumeFlag;
         private bool _savedAutoStart;
+        private bool _savedProjectAutoStartExisted;
+        private bool _savedProjectAutoStart;
         private bool _savedUseHttpTransport;
 
         [SetUp]
@@ -33,6 +35,9 @@ namespace MCPForUnityTests.Editor.Services
             _savedConnectPending = SessionState.GetBool(HttpAutoStartHandler.ConnectPendingKey, false);
             _savedResumeFlag = SessionState.GetBool(HttpBridgeReloadHandler.ResumeSessionKey, false);
             _savedAutoStart = EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false);
+            string projectKey = HttpAutoStartHandler.GetProjectAutoStartPrefKey();
+            _savedProjectAutoStartExisted = EditorPrefs.HasKey(projectKey);
+            _savedProjectAutoStart = EditorPrefs.GetBool(projectKey, false);
             _savedUseHttpTransport = EditorPrefs.GetBool(EditorPrefKeys.UseHttpTransport, true);
             _savedManager = MCPServiceLocator.TransportManager;
 
@@ -40,6 +45,7 @@ namespace MCPForUnityTests.Editor.Services
             SessionState.EraseBool(HttpAutoStartHandler.ConnectPendingKey);
             SessionState.EraseBool(HttpBridgeReloadHandler.ResumeSessionKey);
             EditorPrefs.SetBool(EditorPrefKeys.AutoStartOnLoad, false);
+            EditorPrefs.DeleteKey(projectKey);
             EditorPrefs.SetBool(EditorPrefKeys.UseHttpTransport, true);
             EditorConfigurationCache.Instance.Refresh();
 
@@ -57,6 +63,11 @@ namespace MCPForUnityTests.Editor.Services
             SessionState.SetBool(HttpAutoStartHandler.ConnectPendingKey, _savedConnectPending);
             SessionState.SetBool(HttpBridgeReloadHandler.ResumeSessionKey, _savedResumeFlag);
             EditorPrefs.SetBool(EditorPrefKeys.AutoStartOnLoad, _savedAutoStart);
+            string projectKey = HttpAutoStartHandler.GetProjectAutoStartPrefKey();
+            if (_savedProjectAutoStartExisted)
+                EditorPrefs.SetBool(projectKey, _savedProjectAutoStart);
+            else
+                EditorPrefs.DeleteKey(projectKey);
             EditorPrefs.SetBool(EditorPrefKeys.UseHttpTransport, _savedUseHttpTransport);
             EditorConfigurationCache.Instance.Refresh();
             MCPServiceLocator.Register(_savedManager);
@@ -254,6 +265,106 @@ namespace MCPForUnityTests.Editor.Services
             Assert.IsTrue(HttpAutoStartHandler.TryBeginReconnect());
             Assert.IsFalse(ConnectPendingSet);
             Assert.AreEqual(1, _fakeClient.StartCalls, "an already-running bridge must not be restarted");
+        }
+
+        [Test]
+        public void AutoStartMode_ProjectScope_AppliesOnlyToThatProject()
+        {
+            const string projectA = "test_proj_a_1111";
+            const string projectB = "test_proj_b_2222";
+            try
+            {
+                HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Project, projectA, markCurrentSessionHandled: false);
+
+                Assert.AreEqual(AutoStartMode.Project, HttpAutoStartHandler.GetAutoStartMode(projectA));
+                Assert.IsTrue(HttpAutoStartHandler.IsAutoStartEnabled(projectA));
+                Assert.AreEqual(HttpAutoStartHandler.TickDecision.ShouldStart, HttpAutoStartHandler.TickCore(editorBusy: false, projectHashOverride: projectA));
+
+                Assert.AreEqual(AutoStartMode.Off, HttpAutoStartHandler.GetAutoStartMode(projectB));
+                Assert.IsFalse(HttpAutoStartHandler.IsAutoStartEnabled(projectB));
+                Assert.AreEqual(HttpAutoStartHandler.TickDecision.Skip, HttpAutoStartHandler.TickCore(editorBusy: false, projectHashOverride: projectB));
+
+                Assert.IsFalse(EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false));
+            }
+            finally
+            {
+                EditorPrefs.DeleteKey(HttpAutoStartHandler.GetProjectAutoStartPrefKey(projectA));
+                EditorPrefs.DeleteKey(HttpAutoStartHandler.GetProjectAutoStartPrefKey(projectB));
+            }
+        }
+
+        [Test]
+        public void AutoStartMode_Transitions_SwitchCleanlyAcrossOffProjectAndGlobal()
+        {
+            const string projectA = "test_proj_a_3333";
+            const string projectB = "test_proj_b_4444";
+            const string projectC = "test_proj_c_5555";
+            try
+            {
+                // Project C opts into per-project auto-start independently.
+                HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Project, projectC, markCurrentSessionHandled: false);
+
+                // Enable Global from Project A -> applies to A, B, and C.
+                HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Global, projectA, markCurrentSessionHandled: false);
+                Assert.AreEqual(AutoStartMode.Global, HttpAutoStartHandler.GetAutoStartMode(projectA));
+                Assert.AreEqual(AutoStartMode.Global, HttpAutoStartHandler.GetAutoStartMode(projectB));
+                Assert.AreEqual(AutoStartMode.Global, HttpAutoStartHandler.GetAutoStartMode(projectC));
+                Assert.IsTrue(EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false));
+
+                // Narrow from Global to This Project in Project A -> A stays Project, B turns Off, C keeps Project.
+                HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Project, projectA, markCurrentSessionHandled: false);
+                Assert.AreEqual(AutoStartMode.Project, HttpAutoStartHandler.GetAutoStartMode(projectA));
+                Assert.AreEqual(AutoStartMode.Off, HttpAutoStartHandler.GetAutoStartMode(projectB));
+                Assert.AreEqual(AutoStartMode.Project, HttpAutoStartHandler.GetAutoStartMode(projectC));
+                Assert.IsFalse(EditorPrefs.GetBool(EditorPrefKeys.AutoStartOnLoad, false));
+
+                // Turning Off in Project A clears A while keeping Project C intact.
+                HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Off, projectA, markCurrentSessionHandled: false);
+                Assert.AreEqual(AutoStartMode.Off, HttpAutoStartHandler.GetAutoStartMode(projectA));
+                Assert.AreEqual(AutoStartMode.Project, HttpAutoStartHandler.GetAutoStartMode(projectC));
+
+                // Enabling Global then turning Off from Project B clears Global cleanly.
+                HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Global, projectA, markCurrentSessionHandled: false);
+                HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Off, projectB, markCurrentSessionHandled: false);
+                Assert.AreEqual(AutoStartMode.Off, HttpAutoStartHandler.GetAutoStartMode(projectA));
+                Assert.AreEqual(AutoStartMode.Off, HttpAutoStartHandler.GetAutoStartMode(projectB));
+                Assert.AreEqual(AutoStartMode.Project, HttpAutoStartHandler.GetAutoStartMode(projectC));
+            }
+            finally
+            {
+                EditorPrefs.DeleteKey(HttpAutoStartHandler.GetProjectAutoStartPrefKey(projectA));
+                EditorPrefs.DeleteKey(HttpAutoStartHandler.GetProjectAutoStartPrefKey(projectB));
+                EditorPrefs.DeleteKey(HttpAutoStartHandler.GetProjectAutoStartPrefKey(projectC));
+            }
+        }
+
+        [Test]
+        public void SetAutoStartMode_InteractiveEnable_DefersToNextLaunchAndOffCancelsPendingReconnect()
+        {
+            const string projectA = "test_proj_a_6666";
+            try
+            {
+                // Enabling interactively in an already-open session latches the current session
+                // so a mid-session domain reload won't unexpectedly launch MCP.
+                HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Project, projectA, markCurrentSessionHandled: true);
+                Assert.IsTrue(LatchSet);
+                Assert.AreEqual(HttpAutoStartHandler.TickDecision.Skip, HttpAutoStartHandler.TickCore(editorBusy: false, projectHashOverride: projectA));
+
+                // Simulate next Unity launch (SessionState cleared): auto-start triggers once ready.
+                SessionState.EraseBool(HttpAutoStartHandler.SessionInitKey);
+                Assert.AreEqual(HttpAutoStartHandler.TickDecision.DeferBusy, HttpAutoStartHandler.TickCore(editorBusy: true, projectHashOverride: projectA));
+                Assert.AreEqual(HttpAutoStartHandler.TickDecision.ShouldStart, HttpAutoStartHandler.TickCore(editorBusy: false, projectHashOverride: projectA));
+
+                // Disabling cancels any pending reconnect marker.
+                SessionState.SetBool(HttpAutoStartHandler.ConnectPendingKey, true);
+                HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Off, projectA, markCurrentSessionHandled: true);
+                Assert.IsFalse(ConnectPendingSet);
+                Assert.AreEqual(AutoStartMode.Off, HttpAutoStartHandler.GetAutoStartMode(projectA));
+            }
+            finally
+            {
+                EditorPrefs.DeleteKey(HttpAutoStartHandler.GetProjectAutoStartPrefKey(projectA));
+            }
         }
     }
 }

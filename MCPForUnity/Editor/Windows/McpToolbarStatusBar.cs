@@ -55,6 +55,22 @@ namespace MCPForUnity.Editor.Windows
         }
     }
 
+    internal readonly struct AutoStartMenuLabels
+    {
+        public readonly string Root;
+        public readonly string Off;
+        public readonly string Project;
+        public readonly string Global;
+
+        public AutoStartMenuLabels(string root, string off, string project, string global)
+        {
+            Root = root;
+            Off = off;
+            Project = project;
+            Global = global;
+        }
+    }
+
     /// <summary>
     /// Pure presentation model builder for the Unity main toolbar MCP status bar.
     /// Kept separate from [InitializeOnLoad] so unit tests can exercise all state transitions
@@ -62,6 +78,20 @@ namespace MCPForUnity.Editor.Windows
     /// </summary>
     internal static class McpToolbarStatusBarModel
     {
+        internal static AutoStartMenuLabels GetAutoStartMenuLabels(bool zh)
+        {
+            return zh
+                ? new AutoStartMenuLabels(
+                    root: "随项目自动启动",
+                    off: "随项目自动启动/关闭",
+                    project: "随项目自动启动/本项目",
+                    global: "随项目自动启动/全局")
+                : new AutoStartMenuLabels(
+                    root: "Auto-Start with Project",
+                    off: "Auto-Start with Project/Off",
+                    project: "Auto-Start with Project/This Project",
+                    global: "Auto-Start with Project/Global");
+        }
         internal static string FormatErrorMessage(bool zh, ServerErrorKind errorKind, string fallbackDetail)
         {
             return errorKind switch
@@ -939,6 +969,23 @@ namespace MCPForUnity.Editor.Windows
                         () => { _ = McpServerStatusService.ToggleBridgeSessionAsync(showDialogs: false); });
                 }
             }
+
+            menu.AddSeparator(string.Empty);
+
+            AutoStartMode autoStartMode = HttpAutoStartHandler.GetAutoStartMode();
+            AutoStartMenuLabels autoStartLabels = McpToolbarStatusBarModel.GetAutoStartMenuLabels(zh);
+            menu.AddItem(
+                new GUIContent(autoStartLabels.Off),
+                autoStartMode == AutoStartMode.Off,
+                () => HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Off));
+            menu.AddItem(
+                new GUIContent(autoStartLabels.Project),
+                autoStartMode == AutoStartMode.Project,
+                () => HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Project));
+            menu.AddItem(
+                new GUIContent(autoStartLabels.Global),
+                autoStartMode == AutoStartMode.Global,
+                () => HttpAutoStartHandler.SetAutoStartMode(AutoStartMode.Global));
 
             menu.AddSeparator(string.Empty);
 

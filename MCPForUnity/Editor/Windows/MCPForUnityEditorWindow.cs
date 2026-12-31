@@ -671,6 +671,7 @@ namespace MCPForUnity.Editor.Windows
             }
 
             connectionSection?.OnSharedServerStateChanged();
+            advancedSection?.SyncAutoStartToggle();
         }
 
         private void OnSharedUpdateStateChanged()

@@ -35,7 +35,7 @@ This fork is based on [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-m
   - Non-blocking `uvx --offline` cache probe (`python -c "import sys"`) with TTL caching and cached `uvx` / Claude CLI path resolution (`PathResolverService`).
 - **Unity Main Toolbar Status Bar (`McpToolbarStatusBar`)**
   - Native Unity Editor main toolbar control (positioned left of Undo History / Search / Layers / Layout) supporting both Chinese and English Unity Editor locales.
-  - Displays live server & session status, real-time startup stages, one-click Start / Stop / Connect, and a dropdown menu (Open MCP Window, Restart Server, Check for Updates, Open Server Log).
+  - Displays live server & session status, real-time startup stages, one-click Start / Stop / Connect, and a dropdown menu (Open MCP Window, Restart Server, Auto-Start with Project [Off / This Project / Global], Check for Updates, Open Server Log).
   - Hover tooltip shows the **per-stage startup timing breakdown** (environment setup, cache check, download/install, server launch, readiness wait, session connect) after startup completes, along with current update check status.
 - **VPM Update Notifications (Read-Only)**
   - Non-blocking background update checks against the VPM listing (`index.json`) on each Unity Editor launch and periodically (30-minute cache TTL) without ever downloading or modifying project files inside Unity.
